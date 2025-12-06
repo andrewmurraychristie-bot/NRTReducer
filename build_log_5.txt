@@ -1,0 +1,76 @@
+> Task :app:preBuild UP-TO-DATE
+> Task :app:preDebugBuild UP-TO-DATE
+> Task :app:mergeDebugNativeDebugMetadata NO-SOURCE
+> Task :app:checkKotlinGradlePluginConfigurationErrors
+> Task :app:checkDebugAarMetadata UP-TO-DATE
+> Task :app:generateDebugResValues UP-TO-DATE
+> Task :app:mapDebugSourceSetPaths UP-TO-DATE
+> Task :app:generateDebugResources UP-TO-DATE
+> Task :app:mergeDebugResources UP-TO-DATE
+> Task :app:packageDebugResources UP-TO-DATE
+> Task :app:parseDebugLocalResources UP-TO-DATE
+> Task :app:createDebugCompatibleScreenManifests UP-TO-DATE
+> Task :app:extractDeepLinksDebug UP-TO-DATE
+> Task :app:processDebugMainManifest UP-TO-DATE
+> Task :app:processDebugManifest UP-TO-DATE
+> Task :app:processDebugManifestForPackage UP-TO-DATE
+> Task :app:processDebugResources UP-TO-DATE
+> Task :app:javaPreCompileDebug UP-TO-DATE
+> Task :app:mergeDebugShaders UP-TO-DATE
+> Task :app:compileDebugShaders NO-SOURCE
+> Task :app:generateDebugAssets UP-TO-DATE
+> Task :app:mergeDebugAssets UP-TO-DATE
+> Task :app:compressDebugAssets UP-TO-DATE
+> Task :app:checkDebugDuplicateClasses UP-TO-DATE
+> Task :app:desugarDebugFileDependencies UP-TO-DATE
+> Task :app:mergeExtDexDebug UP-TO-DATE
+> Task :app:mergeLibDexDebug UP-TO-DATE
+> Task :app:mergeDebugJniLibFolders UP-TO-DATE
+> Task :app:mergeDebugNativeLibs NO-SOURCE
+> Task :app:stripDebugDebugSymbols NO-SOURCE
+> Task :app:validateSigningDebug UP-TO-DATE
+> Task :app:writeDebugAppMetadata UP-TO-DATE
+> Task :app:writeDebugSigningConfigVersions UP-TO-DATE
+> Task :app:kaptGenerateStubsDebugKotlin
+> Task :app:kaptDebugKotlin
+
+> Task :app:compileDebugKotlin
+w: file:///C:/Users/Toph/.gemini/antigravity/scratch/NRTReplacer/app/src/main/java/com/example/nrtreplacer/MainActivity.kt:123:20 'checkOpNoThrow(String, Int, String): Int' is deprecated. Deprecated in Java
+w: file:///C:/Users/Toph/.gemini/antigravity/scratch/NRTReplacer/app/src/main/java/com/example/nrtreplacer/domain/ParadoxInterceptor.kt:25:79 Elvis operator (?:) always returns the left operand of non-nullable type Double
+w: file:///C:/Users/Toph/.gemini/antigravity/scratch/NRTReplacer/app/src/main/java/com/example/nrtreplacer/domain/ProtocolEnforcer.kt:14:9 Parameter 'history' is never used
+w: file:///C:/Users/Toph/.gemini/antigravity/scratch/NRTReplacer/app/src/main/java/com/example/nrtreplacer/domain/ProtocolEnforcer.kt:15:9 Parameter 'profile' is never used
+w: file:///C:/Users/Toph/.gemini/antigravity/scratch/NRTReplacer/app/src/main/java/com/example/nrtreplacer/domain/ProtocolEnforcer.kt:42:17 Variable 'isSedentary' is never used
+w: file:///C:/Users/Toph/.gemini/antigravity/scratch/NRTReplacer/app/src/main/java/com/example/nrtreplacer/logic/Simulation.kt:124:24 'PharmacokineticMath' is deprecated. Use com.example.nrtreplacer.core.PharmacokineticEngine instead
+w: file:///C:/Users/Toph/.gemini/antigravity/scratch/NRTReplacer/app/src/main/java/com/example/nrtreplacer/logic/Simulation.kt:211:18 'NicotineEngine' is deprecated. Use com.example.nrtreplacer.core.PharmacokineticEngine instead
+w: file:///C:/Users/Toph/.gemini/antigravity/scratch/NRTReplacer/app/src/main/java/com/example/nrtreplacer/sensor/ContextSniffer.kt:189:72 'MOVE_TO_FOREGROUND: Int' is deprecated. Deprecated in Java
+w: file:///C:/Users/Toph/.gemini/antigravity/scratch/NRTReplacer/app/src/main/java/com/example/nrtreplacer/sensor/DbscanClusterer.kt:13:23 Parameter 'events' is never used
+w: file:///C:/Users/Toph/.gemini/antigravity/scratch/NRTReplacer/app/src/main/java/com/example/nrtreplacer/ui/HomeScreen.kt:46:49 'List: ImageVector' is deprecated. Use the AutoMirrored version at Icons.AutoMirrored.Filled.List
+w: file:///C:/Users/Toph/.gemini/antigravity/scratch/NRTReplacer/app/src/main/java/com/example/nrtreplacer/ui/MainViewModel.kt:119:18 Parameter 'months' is never used
+w: file:///C:/Users/Toph/.gemini/antigravity/scratch/NRTReplacer/app/src/main/java/com/example/nrtreplacer/worker/SimulationWorker.kt:27:22 'NicotineEngine' is deprecated. Use com.example.nrtreplacer.core.PharmacokineticEngine instead
+w: file:///C:/Users/Toph/.gemini/antigravity/scratch/NRTReplacer/app/src/main/java/com/example/nrtreplacer/worker/SimulationWorker.kt:62:38 'NicotineEngine' is deprecated. Use com.example.nrtreplacer.core.PharmacokineticEngine instead
+
+> Task :app:compileDebugJavaWithJavac
+warning: [options] source value 8 is obsolete and will be removed in a future release
+warning: [options] target value 8 is obsolete and will be removed in a future release
+warning: [options] To suppress warnings about obsolete options, use -Xlint:-options.
+3 warnings
+
+> Task :app:hiltAggregateDepsDebug
+
+> Task :app:hiltJavaCompileDebug
+warning: [options] source value 8 is obsolete and will be removed in a future release
+warning: [options] target value 8 is obsolete and will be removed in a future release
+warning: [options] To suppress warnings about obsolete options, use -Xlint:-options.
+3 warnings
+
+> Task :app:processDebugJavaRes
+> Task :app:transformDebugClassesWithAsm
+> Task :app:dexBuilderDebug
+> Task :app:mergeProjectDexDebug
+> Task :app:mergeDebugJavaResource
+> Task :app:packageDebug
+> Task :app:createDebugApkListingFileRedirect
+> Task :app:assembleDebug
+
+BUILD SUCCESSFUL in 39s
+38 actionable tasks: 14 executed, 24 up-to-date

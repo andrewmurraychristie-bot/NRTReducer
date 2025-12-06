@@ -1,0 +1,78 @@
+> Task :app:clean
+> Task :app:preBuild UP-TO-DATE
+> Task :app:preDebugBuild UP-TO-DATE
+> Task :app:mergeDebugNativeDebugMetadata NO-SOURCE
+> Task :app:checkKotlinGradlePluginConfigurationErrors
+> Task :app:generateDebugResValues
+> Task :app:mapDebugSourceSetPaths
+> Task :app:checkDebugAarMetadata
+> Task :app:generateDebugResources
+> Task :app:packageDebugResources
+> Task :app:createDebugCompatibleScreenManifests
+> Task :app:extractDeepLinksDebug
+> Task :app:parseDebugLocalResources
+> Task :app:processDebugMainManifest
+> Task :app:processDebugManifest
+> Task :app:mergeDebugShaders
+> Task :app:compileDebugShaders NO-SOURCE
+> Task :app:generateDebugAssets UP-TO-DATE
+> Task :app:javaPreCompileDebug
+> Task :app:mergeDebugAssets
+> Task :app:compressDebugAssets
+> Task :app:desugarDebugFileDependencies
+> Task :app:mergeDebugJniLibFolders
+> Task :app:mergeDebugNativeLibs NO-SOURCE
+> Task :app:stripDebugDebugSymbols NO-SOURCE
+> Task :app:validateSigningDebug
+> Task :app:writeDebugAppMetadata
+> Task :app:writeDebugSigningConfigVersions
+> Task :app:checkDebugDuplicateClasses
+> Task :app:processDebugManifestForPackage
+> Task :app:mergeLibDexDebug
+> Task :app:mergeDebugResources
+> Task :app:processDebugResources
+> Task :app:mergeExtDexDebug
+> Task :app:kaptGenerateStubsDebugKotlin
+> Task :app:kaptDebugKotlin
+
+> Task :app:compileDebugKotlin
+w: file:///C:/Users/Toph/.gemini/antigravity/scratch/NRTReplacer/app/src/main/java/com/example/nrtreplacer/GraphView.kt:152:22 Name shadowed: minutes
+w: file:///C:/Users/Toph/.gemini/antigravity/scratch/NRTReplacer/app/src/main/java/com/example/nrtreplacer/GraphView.kt:154:22 Name shadowed: x
+w: file:///C:/Users/Toph/.gemini/antigravity/scratch/NRTReplacer/app/src/main/java/com/example/nrtreplacer/MainActivity.kt:123:20 'checkOpNoThrow(String, Int, String): Int' is deprecated. Deprecated in Java
+w: file:///C:/Users/Toph/.gemini/antigravity/scratch/NRTReplacer/app/src/main/java/com/example/nrtreplacer/domain/BayesianRiskEngine.kt:50:13 Variable 'recentEvents' is never used
+w: file:///C:/Users/Toph/.gemini/antigravity/scratch/NRTReplacer/app/src/main/java/com/example/nrtreplacer/domain/ParadoxInterceptor.kt:25:79 Elvis operator (?:) always returns the left operand of non-nullable type Double
+w: file:///C:/Users/Toph/.gemini/antigravity/scratch/NRTReplacer/app/src/main/java/com/example/nrtreplacer/domain/ProtocolEnforcer.kt:14:9 Parameter 'history' is never used
+w: file:///C:/Users/Toph/.gemini/antigravity/scratch/NRTReplacer/app/src/main/java/com/example/nrtreplacer/domain/ProtocolEnforcer.kt:15:9 Parameter 'profile' is never used
+w: file:///C:/Users/Toph/.gemini/antigravity/scratch/NRTReplacer/app/src/main/java/com/example/nrtreplacer/domain/ProtocolEnforcer.kt:42:17 Variable 'isSedentary' is never used
+w: file:///C:/Users/Toph/.gemini/antigravity/scratch/NRTReplacer/app/src/main/java/com/example/nrtreplacer/sensor/ContextSniffer.kt:189:72 'MOVE_TO_FOREGROUND: Int' is deprecated. Deprecated in Java
+w: file:///C:/Users/Toph/.gemini/antigravity/scratch/NRTReplacer/app/src/main/java/com/example/nrtreplacer/sensor/DbscanClusterer.kt:13:23 Parameter 'events' is never used
+w: file:///C:/Users/Toph/.gemini/antigravity/scratch/NRTReplacer/app/src/main/java/com/example/nrtreplacer/ui/HomeScreen.kt:44:49 'List: ImageVector' is deprecated. Use the AutoMirrored version at Icons.AutoMirrored.Filled.List
+w: file:///C:/Users/Toph/.gemini/antigravity/scratch/NRTReplacer/app/src/main/java/com/example/nrtreplacer/ui/LogList.kt:71:102 Elvis operator (?:) always returns the left operand of non-nullable type ParadoxReason
+w: file:///C:/Users/Toph/.gemini/antigravity/scratch/NRTReplacer/app/src/main/java/com/example/nrtreplacer/ui/MainViewModel.kt:88:13 Variable 'now' is never used
+w: file:///C:/Users/Toph/.gemini/antigravity/scratch/NRTReplacer/app/src/main/java/com/example/nrtreplacer/ui/MainViewModel.kt:182:18 Parameter 'months' is never used
+
+> Task :app:compileDebugJavaWithJavac
+warning: [options] source value 8 is obsolete and will be removed in a future release
+warning: [options] target value 8 is obsolete and will be removed in a future release
+warning: [options] To suppress warnings about obsolete options, use -Xlint:-options.
+3 warnings
+
+> Task :app:hiltAggregateDepsDebug
+
+> Task :app:hiltJavaCompileDebug
+warning: [options] source value 8 is obsolete and will be removed in a future release
+warning: [options] target value 8 is obsolete and will be removed in a future release
+warning: [options] To suppress warnings about obsolete options, use -Xlint:-options.
+3 warnings
+
+> Task :app:processDebugJavaRes
+> Task :app:transformDebugClassesWithAsm
+> Task :app:dexBuilderDebug
+> Task :app:mergeProjectDexDebug
+> Task :app:mergeDebugJavaResource
+> Task :app:packageDebug
+> Task :app:createDebugApkListingFileRedirect
+> Task :app:assembleDebug
+
+BUILD SUCCESSFUL in 1m 21s
+39 actionable tasks: 39 executed

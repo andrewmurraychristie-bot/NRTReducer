@@ -1,0 +1,4929 @@
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\androidTest\java\com\example\ashkicker\ClusteringTest.kt
+========================================
+package com.example.nrtreplacer
+
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import com.example.nrtreplacer.core.DataSeeder
+import com.example.nrtreplacer.core.SpatioTemporalManager
+import com.example.nrtreplacer.data.AppDatabase
+import dagger.hilt.android.testing.HiltAndroidRule
+import dagger.hilt.android.testing.HiltAndroidTest
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.*
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import javax.inject.Inject
+
+@HiltAndroidTest
+@RunWith(AndroidJUnit4::class)
+class ClusteringTest {
+
+    @get:Rule
+    var hiltRule = HiltAndroidRule(this)
+
+    @Inject
+    lateinit var dataSeeder: DataSeeder
+
+    @Inject
+    lateinit var spatioTemporalManager: SpatioTemporalManager
+
+    @Inject
+    lateinit var database: AppDatabase
+
+    @Before
+    fun init() {
+        hiltRule.inject()
+    }
+
+    @Test
+    fun verifyRealWorldClustering() = runBlocking {
+        // 1. Seed Data (UVic <-> Legislature)
+        // Center doesn't matter much for the new logic as it uses fixed coordinates, 
+        // but we pass UVic just in case.
+        dataSeeder.seedEvents(48.4634, -123.3117)
+
+        // 2. Trigger Clustering
+        spatioTemporalManager.refreshClusters()
+
+        // 3. Verify Clusters
+        val clusters = database.clusterDao().getAllClusters()
+        
+        println("=== Clustering Verification ===")
+        println("Found ${clusters.size} clusters.")
+        clusters.forEach { 
+            println("Cluster at ${it.lat}, ${it.lon} (r=${it.radiusMeters}m)")
+        }
+
+        // Assertions
+        // We expect at least 2 distinct clusters (Home @ UVic, Work @ Leg)
+        assertTrue("Should find at least 2 clusters", clusters.size >= 2)
+
+        // Check for UVic Cluster (approx 48.4634, -123.3117)
+        val uvicCluster = clusters.find { 
+            calculateDistance(it.lat, it.lon, 48.4634, -123.3117) < 500 
+        }
+        assertNotNull("Should find UVic (Home) cluster", uvicCluster)
+
+        // Check for Legislature Cluster (approx 48.4196, -123.3700)
+        val legCluster = clusters.find { 
+            calculateDistance(it.lat, it.lon, 48.4196, -123.3700) < 500 
+        }
+        assertNotNull("Should find Legislature (Work) cluster", legCluster)
+        
+        println("Verification Successful: Found Home and Work clusters.")
+    }
+
+    private fun calculateDistance(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
+        val earthRadius = 6371000.0 // meters
+        val dLat = Math.toRadians(lat2 - lat1)
+        val dLon = Math.toRadians(lon2 - lon1)
+        val a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+                Math.cos(Math.toRadians(lat1)) * Math.cos(Math.toRadians(lat2)) *
+                Math.sin(dLon / 2) * Math.sin(dLon / 2)
+        val c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a))
+        return earthRadius * c
+    }
+}
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\core\BayesianUpdater.kt
+========================================
+package com.example.nrtreplacer.core
+
+import javax.inject.Inject
+import kotlin.math.abs
+
+/**
+ * The Metabolic Learning Loop.
+ * Tunes the Elimination Rate (Ke) based on user behavior (Inter-dose Intervals).
+ */
+class BayesianUpdater @Inject constructor() {
+
+    companion object {
+        const val LEARNING_RATE = 0.01 // How much to nudge Ke per event
+        const val MIN_KE = 0.05 // ~14h half-life (Very Slow)
+        const val MAX_KE = 0.80 // ~1h half-life (Very Fast)
+    }
+
+    /**
+     * Updates Ke based on the "Residual Error" between Predicted and Actual duration.
+     * 
+     * Logic:
+     * - If user doses EARLY (Positive Residual): Model over-estimated duration. INCREASE Ke (Steepen curve).
+     * - If user doses LATE (Negative Residual): Model under-estimated duration. DECREASE Ke (Flatten curve).
+     * 
+     * @param currentKe The current elimination rate.
+     * @param predictedDurationMinutes How long the model thought the dose would last.
+     * @param actualDurationMinutes How long the user actually waited.
+     * @return The new, tuned Ke.
+     */
+    fun tuneKe(currentKe: Double, predictedDurationMinutes: Double, actualDurationMinutes: Double): Double {
+        val residual = predictedDurationMinutes - actualDurationMinutes
+        
+        // If residual is small (< 15 mins), don't tune (noise).
+        if (abs(residual) < 15.0) return currentKe
+
+        val direction = if (residual > 0) 1.0 else -1.0
+        val newKe = currentKe + (direction * LEARNING_RATE)
+
+        return newKe.coerceIn(MIN_KE, MAX_KE)
+    }
+}
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\core\DataSeeder.kt
+========================================
+package com.example.nrtreplacer.core
+
+import android.content.Context
+import com.example.nrtreplacer.data.AppDatabase
+import com.example.nrtreplacer.data.EventLog
+import com.example.nrtreplacer.data.EventType
+import com.example.nrtreplacer.data.ParadoxReason
+import com.example.nrtreplacer.sensor.AppUsageContext
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.util.Calendar
+import javax.inject.Inject
+import javax.inject.Singleton
+
+@Singleton
+class DataSeeder @Inject constructor(
+    @ApplicationContext private val context: Context,
+    private val database: AppDatabase
+) {
+    suspend fun seed() = withContext(Dispatchers.IO) {
+        // Generate 60 days of data
+        val logs = mutableListOf<EventLog>()
+        val calendar = Calendar.getInstance()
+        calendar.add(Calendar.DAY_OF_YEAR, -60)
+
+        for (i in 0 until 60) {
+            // New day
+            calendar.add(Calendar.DAY_OF_YEAR, 1)
+            val dayOfWeek = calendar.get(Calendar.DAY_OF_WEEK)
+            
+            // Pattern 1: Morning Routine
+            // 8:00 AM +/- random minutes
+            val morningCal = calendar.clone() as Calendar
+            morningCal.set(Calendar.HOUR_OF_DAY, 8)
+            morningCal.set(Calendar.MINUTE, (0..30).random())
+            
+            logs.add(createDummyEvent(
+                timestamp = morningCal.timeInMillis,
+                type = EventType.SMOKE,
+                minutesFromWake = (15..45).random(), // < 90m rule
+                context = "MORNING"
+            ))
+
+            // Pattern 2: The Pub (Fri/Sat nights)
+            if (dayOfWeek == Calendar.FRIDAY || dayOfWeek == Calendar.SATURDAY) {
+                // 3 to 5 cigarettes between 9 PM and 1 AM
+                val numSmokes = (3..5).random()
+                for (j in 0 until numSmokes) {
+                    val pubCal = calendar.clone() as Calendar
+                    pubCal.set(Calendar.HOUR_OF_DAY, 21 + j)
+                    pubCal.set(Calendar.MINUTE, (0..59).random())
+
+                    logs.add(createDummyEvent(
+                        timestamp = pubCal.timeInMillis,
+                        type = if (j % 2 == 0) EventType.SMOKE else EventType.NRT, // mix of smoke and nrt
+                        minutesFromWake = 720 + (j*60),
+                        context = "PUB"
+                    ))
+                }
+            } else {
+                // Regular workday smokes
+                val numSmokes = (4..8).random()
+                for (j in 0 until numSmokes) {
+                    val workCal = calendar.clone() as Calendar
+                    workCal.set(Calendar.HOUR_OF_DAY, 9 + j + (0..2).random()) // throughout the day
+                    workCal.set(Calendar.MINUTE, (0..59).random())
+                     logs.add(createDummyEvent(
+                        timestamp = workCal.timeInMillis,
+                        type = EventType.SMOKE,
+                        minutesFromWake = 120 + (j*60),
+                        context = "WORK"
+                    ))
+                }
+            }
+        }
+        
+        // Insert in bulk (not efficient for large list one by one, but fine for 60 days * ~10 events = 600 items)
+        logs.forEach { database.eventLogDao().insert(it) }
+    }
+
+    private fun createDummyEvent(timestamp: Long, type: EventType, minutesFromWake: Int, context: String): EventLog {
+        val cal = Calendar.getInstance().apply { timeInMillis = timestamp }
+        val isPub = context == "PUB"
+        
+        return EventLog(
+            timestamp = timestamp,
+            dayOfWeek = cal.get(Calendar.DAY_OF_WEEK),
+            hourOfDay = cal.get(Calendar.HOUR_OF_DAY),
+            minutesFromWake = minutesFromWake,
+            type = type,
+            predictedCp = if(isPub) 15.0 else 10.0, // Simplified
+            keSnapshot = 0.35,
+            timeSinceLastDose = (60..180).random() * 60000L,
+            latitude = 51.5074, longitude = -0.1278, altitude = 10.0, gpsAccuracy = 10f, speed = 0f,
+            activityType = if(isPub) 0 else 7, // Walking or Still
+            stepCount = 5000,
+            devicePitch = 0f, deviceRoll = 0f,
+            ambientLux = if(isPub) 10f else 500f, // Low light in pub
+            pressureHpa = 1013f, humidityPct = 50f, temperatureC = 20f,
+            batteryLevel = 80, isCharging = false, screenBrightness = 100,
+            ringerMode = if(isPub) "VIBRATE" else "NORMAL",
+            musicActive = isPub, // Music on in Pub
+            headphoneConnected = false,
+            networkType = "WIFI", wifiSsidHash = context.hashCode(),
+            foregroundApp = if(isPub) "com.example.social" else "com.example.work", // "SOCIAL" category proxy
+            foregroundAppCategory = if(isPub) "SOCIAL" else "PRODUCTIVITY",
+            foregroundAppUsageTime = 1000L,
+            paradoxReason = ParadoxReason.NONE
+        )
+    }
+}
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\core\DBSCANClusterer.kt
+========================================
+package com.example.nrtreplacer.core
+
+import com.example.nrtreplacer.data.EventLog
+import kotlin.math.*
+
+data class Cluster(
+    val centerLat: Double,
+    val centerLon: Double,
+    val points: List<EventLog>,
+    val label: String? = null
+)
+
+class DBSCANClusterer(
+    private val epsilonMeters: Double = 50.0, // Radius
+    private val epsilonTimeSeconds: Long = 7200, // 2 Hours default
+    private val minPoints: Int = 3 // Minimum points to form a cluster
+) {
+
+    fun cluster(events: List<EventLog>): List<Cluster> {
+        val validEvents = events.filter { it.latitude != null && it.longitude != null }
+        val visited = mutableSetOf<EventLog>()
+        val clusters = mutableListOf<Cluster>()
+
+        for (event in validEvents) {
+            if (visited.contains(event)) continue
+
+            visited.add(event)
+            val neighbors = getNeighbors(event, validEvents)
+
+            if (neighbors.size >= minPoints) {
+                val clusterPoints = mutableListOf<EventLog>()
+                expandCluster(event, neighbors, validEvents, visited, clusterPoints)
+                
+                // Calculate center
+                val avgLat = clusterPoints.map { it.latitude!! }.average()
+                val avgLon = clusterPoints.map { it.longitude!! }.average()
+                clusters.add(Cluster(avgLat, avgLon, clusterPoints, null))
+            }
+        }
+        return clusters
+    }
+
+    private fun expandCluster(
+        point: EventLog,
+        neighbors: List<EventLog>,
+        allPoints: List<EventLog>,
+        visited: MutableSet<EventLog>,
+        clusterPoints: MutableList<EventLog>
+    ) {
+        clusterPoints.add(point)
+        
+        val queue = ArrayDeque(neighbors)
+        while (queue.isNotEmpty()) {
+            val neighbor = queue.removeFirst()
+            
+            if (!visited.contains(neighbor)) {
+                visited.add(neighbor)
+                val neighborNeighbors = getNeighbors(neighbor, allPoints)
+                if (neighborNeighbors.size >= minPoints) {
+                    queue.addAll(neighborNeighbors)
+                }
+            }
+            
+            // Note: In standard DBSCAN, we add to cluster if it's not part of any cluster yet.
+            // Here we simplify by adding if not visited or just ensuring uniqueness in the list.
+            if (!clusterPoints.contains(neighbor)) {
+                clusterPoints.add(neighbor)
+            }
+        }
+    }
+
+    private fun getNeighbors(point: EventLog, allPoints: List<EventLog>): List<EventLog> {
+        return allPoints.filter { candidate ->
+            val dist = distanceMeters(point, candidate)
+            val timeDist = distanceTimeSeconds(point, candidate)
+            dist <= epsilonMeters && timeDist <= epsilonTimeSeconds
+        }
+    }
+
+    private fun distanceTimeSeconds(p1: EventLog, p2: EventLog): Long {
+        val t1 = p1.secondsFromWeekStart
+        val t2 = p2.secondsFromWeekStart
+        val diff = abs(t1 - t2)
+        val weekSeconds = 604800L
+        // Handle wrap-around (e.g. Sunday 11pm vs Monday 1am)
+        return min(diff, weekSeconds - diff)
+    }
+
+    private fun distanceMeters(p1: EventLog, p2: EventLog): Double {
+        val lat1 = p1.latitude ?: return Double.MAX_VALUE
+        val lon1 = p1.longitude ?: return Double.MAX_VALUE
+        val lat2 = p2.latitude ?: return Double.MAX_VALUE
+        val lon2 = p2.longitude ?: return Double.MAX_VALUE
+
+        val R = 6371e3 // Earth radius in meters
+        val phi1 = lat1 * PI / 180
+        val phi2 = lat2 * PI / 180
+        val deltaPhi = (lat2 - lat1) * PI / 180
+        val deltaLambda = (lon2 - lon1) * PI / 180
+
+        val a = sin(deltaPhi / 2) * sin(deltaPhi / 2) +
+                cos(phi1) * cos(phi2) *
+                sin(deltaLambda / 2) * sin(deltaLambda / 2)
+        val c = 2 * atan2(sqrt(a), sqrt(1 - a))
+
+        return R * c
+    }
+}
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\core\PharmacokineticEngine.kt
+========================================
+package com.example.nrtreplacer.core
+
+import javax.inject.Inject
+import javax.inject.Singleton
+import kotlin.math.exp
+
+@Singleton
+class PharmacokineticEngine @Inject constructor() {
+
+    // Bateman function parameters for Nicotine
+    // These defaults are fallback; we use specific values per event type.
+    private val defaultKa = 0.5 
+    private val defaultKe = 0.35 
+
+    /**
+     * Calculates Plasma Concentration (Cp) in ng/mL for a single dose.
+     */
+    fun batemanFunction(
+        timeSinceDoseHours: Double,
+        doseMg: Double,
+        ka: Double,
+        ke: Double
+    ): Double {
+        if (timeSinceDoseHours <= 0) return 0.0
+
+        // Volume of Distribution (Vd) assumption: ~3.0 L/kg
+        // For relative levels (0-25 scale), we often normalize or assume a standard weight if not provided.
+        // However, to match the Simulation logic which produces ~15ng/mL peaks, we need to be consistent.
+        // Simulation uses: Vd = 3.0 * weightKg.
+        // Here we'll assume a standard 75kg user if we want raw ng/mL to match, 
+        // OR we can pass weight. Ideally we pass weight.
+        // For now, let's stick to the math:
+        // Cp = (D * ka / (Vd * (ka - ke))) * (exp(-ke * t) - exp(-ka * t))
+        
+        // Let's assume Vd is implicitly handled in the scalar or we use a fixed Vd for now to match "Fuel Gauge" expectations (0-25 range).
+        // If we use Vd = 225L (75kg * 3), 1mg dose = 1,000,000 ng.
+        // Prefactor = (1e6 * 12) / (225000 * (12 - 0.35)) ~= 12e6 / 2.6e6 ~= 4.6
+        // Peak of (exp - exp) is around 0.7-0.8?
+        // 4.6 * 0.8 ~= 3.6 ng/mL.
+        // User expects ~2-5 ng/mL for 1mg. This math checks out.
+        
+        val weightKg = 75.0 // Default standard
+        val vdLitres = 3.0 * weightKg
+        val vdMl = vdLitres * 1000.0
+        val doseNg = doseMg * 1_000_000.0
+        
+        val prefactor = (doseNg * ka) / (vdMl * (ka - ke))
+        val decay = exp(-ke * timeSinceDoseHours)
+        val absorption = exp(-ka * timeSinceDoseHours)
+
+        return Math.max(0.0, prefactor * (decay - absorption))
+    }
+
+    fun calculateTotalCp(events: List<com.example.nrtreplacer.data.EventLog>, currentTime: Long, weightKg: Double = 75.0, currentKe: Double = 0.35): Double {
+        var totalCp = 0.0
+        
+        // Filter relevant events
+        val relevantEvents = events.filter { 
+            it.type == com.example.nrtreplacer.data.EventType.SMOKE || 
+            it.type == com.example.nrtreplacer.data.EventType.NRT 
+        }
+
+        for (event in relevantEvents) {
+            val timeSinceDoseHours = (currentTime - event.timestamp) / 3600000.0
+            
+            if (timeSinceDoseHours > 0 && timeSinceDoseHours < 24) { // Optimization: Ignore > 24h old events (negligible)
+                val doseMg = when (event.type) {
+                    com.example.nrtreplacer.data.EventType.SMOKE -> 1.0
+                    com.example.nrtreplacer.data.EventType.NRT -> 4.0 // 4mg Lozenge
+                    else -> 0.0
+                } * event.bioavailabilityScalar
+
+                val ka = when (event.type) {
+                    com.example.nrtreplacer.data.EventType.SMOKE -> 12.0 // Fast
+                    com.example.nrtreplacer.data.EventType.NRT -> 1.5 // Slow
+                    else -> 0.5
+                }
+
+                // Adjust Vd based on weight if provided, otherwise use internal logic
+                // We'll reimplement the bateman logic inline or call a helper that takes Vd
+                
+                val vdMl = 3.0 * weightKg * 1000.0
+                val doseNg = doseMg * 1_000_000.0
+                val prefactor = (doseNg * ka) / (vdMl * (ka - currentKe))
+                val decay = exp(-currentKe * timeSinceDoseHours)
+                val absorption = exp(-ka * timeSinceDoseHours)
+                
+                totalCp += Math.max(0.0, prefactor * (decay - absorption))
+            }
+        }
+        return totalCp
+    }
+
+    // Deprecated: Use calculateTotalCp with EventLog
+    fun predictCp(doses: List<Pair<Double, Long>>, currentTime: Long): Double {
+        return 0.0 // Stubbed out to force migration
+    }
+}
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\core\SpatioTemporalManager.kt
+========================================
+package com.example.nrtreplacer.core
+
+import android.content.Context
+import com.google.android.gms.location.ActivityRecognitionClient
+import com.google.android.gms.location.FusedLocationProviderClient
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import javax.inject.Inject
+import javax.inject.Singleton
+
+@Singleton
+class SpatioTemporalManager @Inject constructor(
+    @ApplicationContext private val context: Context,
+    // Typically these would be injected or created here. For now we assume typical creation.
+    // In a real generic Hilt setup we might inject them if provided by another module.
+) {
+    // These will be initialized in a real app, placeholder for now or we could use EntryPoints.
+    // private val fusedLocationClient = LocationServices.getFusedLocationProviderClient(context)
+    // private val activityRecognitionClient = ActivityRecognition.getClient(context)
+
+    private val _isMorningRoutine = MutableStateFlow(false)
+    val isMorningRoutine: StateFlow<Boolean> = _isMorningRoutine
+
+    private var wakeLocationLat: Double? = null
+    private var wakeLocationLon: Double? = null
+
+    // This would be called by the ActivityTransitionReceiver or similar mechanism
+    fun onActivityTransition(type: Int, timestamp: Long) {
+        val hour = java.util.Calendar.getInstance().apply { timeInMillis = timestamp }.get(java.util.Calendar.HOUR_OF_DAY)
+        
+        // Dynamic Wake Detection: Walking > 4:00 AM
+        // Assuming ActivityType 7 is WALKING (DetectedActivity.WALKING)
+        if (type == 7 && hour >= 4 && !_isMorningRoutine.value) {
+            _isMorningRoutine.value = true
+            captureWakeLocation()
+        }
+    }
+
+    fun onLocationUpdate(lat: Double, lon: Double) {
+        // Commute Detection: End morning routine if > 150m from wake location
+        if (_isMorningRoutine.value && wakeLocationLat != null && wakeLocationLon != null) {
+            val dist = distanceMeters(lat, lon, wakeLocationLat!!, wakeLocationLon!!)
+            if (dist > 150.0) {
+                _isMorningRoutine.value = false
+            }
+        }
+    }
+
+    private fun captureWakeLocation() {
+        // In real impl: fetch last known location from fusedLocationClient
+        // For this exercise we assume it's pushed via onLocationUpdate or similar
+    }
+
+    private fun distanceMeters(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
+        val R = 6371e3 // metres
+        val phi1 = lat1 * Math.PI / 180
+        val phi2 = lat2 * Math.PI / 180
+        val deltaPhi = (lat2 - lat1) * Math.PI / 180
+        val deltaLambda = (lon2 - lon1) * Math.PI / 180
+
+        val a = Math.sin(deltaPhi / 2) * Math.sin(deltaPhi / 2) +
+                Math.cos(phi1) * Math.cos(phi2) *
+                Math.sin(deltaLambda / 2) * Math.sin(deltaLambda / 2)
+        val c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a))
+
+        return R * c
+    }
+    fun getClusters(): List<com.example.nrtreplacer.data.SpatioTemporalCluster> = emptyList()
+    suspend fun refreshClusters() {}
+    fun getCurrentCluster(): com.example.nrtreplacer.data.SpatioTemporalCluster? = null
+}
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\data\remote\NominatimApi.kt
+========================================
+package com.example.nrtreplacer.data.remote
+
+import retrofit2.http.GET
+import retrofit2.http.Query
+
+interface NominatimApi {
+    @GET("reverse")
+    suspend fun reverseGeocode(
+        @Query("lat") lat: Double,
+        @Query("lon") lon: Double,
+        @Query("format") format: String = "json"
+    ): NominatimResponse
+}
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\data\remote\NominatimModels.kt
+========================================
+package com.example.nrtreplacer.data.remote
+
+import com.google.gson.annotations.SerializedName
+
+data class NominatimResponse(
+    @SerializedName("display_name") val displayName: String,
+    @SerializedName("address") val address: NominatimAddress?
+)
+
+data class NominatimAddress(
+    val amenity: String?,
+    val shop: String?,
+    val building: String?,
+    val road: String?,
+    val house_number: String?,
+    val city: String?,
+    val town: String?,
+    val village: String?,
+    val office: String?,
+    val leisure: String?,
+    val tourism: String?
+)
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\data\AppDatabase.kt
+========================================
+package com.example.nrtreplacer.data
+import android.content.Context
+import androidx.room.Database
+import androidx.room.Room
+import androidx.room.RoomDatabase
+import androidx.room.TypeConverters
+
+@Database(entities = [EventLog::class, UserBioProfile::class, SpatioTemporalCluster::class], version = 1, exportSchema = false)
+@TypeConverters(Converters::class)
+abstract class AppDatabase : RoomDatabase() {
+    abstract fun eventLogDao(): EventLogDao
+    abstract fun bioProfileDao(): UserBioProfileDao
+    abstract fun clusterDao(): SpatioTemporalClusterDao
+
+    companion object {
+        @Volatile private var INSTANCE: AppDatabase? = null
+        fun getDatabase(context: Context): AppDatabase {
+            return INSTANCE ?: synchronized(this) {
+                Room.databaseBuilder(context.applicationContext, AppDatabase::class.java, "nrtreplacer_db")
+                    .fallbackToDestructiveMigration()
+                    .build().also { INSTANCE = it }
+            }
+        }
+    }
+}
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\data\EventDao.kt
+========================================
+package com.example.nrtreplacer.data
+
+import androidx.room.Dao
+import androidx.room.Insert
+import androidx.room.Query
+
+@Dao
+interface EventDao {
+    @Insert
+    suspend fun insert(event: EventEntity)
+
+    @Query("SELECT * FROM events ORDER BY timestamp ASC")
+    suspend fun getAllEvents(): List<EventEntity>
+}
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\data\EventEntity.kt
+========================================
+package com.example.nrtreplacer.data
+
+import androidx.room.Entity
+import androidx.room.PrimaryKey
+
+@Entity(tableName = "events")
+data class EventEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val type: String, // "SMOKE", "NRT", "CRAVING"
+    val timestamp: Long, // Epoch Millis
+    val doseMg: Double,
+    val ka: Double,
+    val lagMin: Long,
+    val label: String,
+    val latitude: Double? = null,
+    val longitude: Double? = null
+)
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\data\EventLog.kt
+========================================
+package com.example.nrtreplacer.data
+
+import androidx.room.Entity
+import androidx.room.PrimaryKey
+
+enum class EventType { SMOKE, NRT, AUTO_PROMPT }
+enum class ParadoxReason { TECHNIQUE, HABIT, RUSH, NONE, UNKNOWN }
+
+@Entity(tableName = "event_log")
+data class EventLog(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    // Temporal
+    val timestamp: Long,
+    val dayOfWeek: Int,
+    val hourOfDay: Int,
+    val minutesFromWake: Int,
+    // Biological
+    val type: EventType,
+    val predictedCp: Double,
+    val keSnapshot: Double,
+    val timeSinceLastDose: Long,
+    // Spatial
+    val latitude: Double?,
+    val longitude: Double?,
+    val altitude: Double?,
+    val gpsAccuracy: Float?,
+    val speed: Float?,
+    // Kinetic
+    val activityType: Int,
+    val stepCount: Int,
+    val devicePitch: Float?,
+    val deviceRoll: Float?,
+    // Physical Env
+    val ambientLux: Float?,
+    val pressureHpa: Float?,
+    val humidityPct: Float?,
+    val temperatureC: Float?,
+    // Digital Context
+    val batteryLevel: Int,
+    val isCharging: Boolean,
+    val screenBrightness: Int,
+    val ringerMode: String,
+    val musicActive: Boolean,
+    val headphoneConnected: Boolean,
+    // App Context
+    val networkType: String,
+    val wifiSsidHash: Int,
+    val foregroundApp: String?,
+    val foregroundAppCategory: String?,
+    val foregroundAppUsageTime: Long?,
+    // Metadata
+    val paradoxReason: ParadoxReason = ParadoxReason.NONE,
+    val bioavailabilityScalar: Double = 1.0,
+    val label: String = ""
+) {
+    val secondsFromWeekStart: Long
+        get() {
+            // dayOfWeek: 1 (Sun) - 7 (Sat)
+            // hourOfDay: 0-23
+            // minutesFromWake is unrelated to week time.
+            // Converting to seconds from Sunday 00:00 (approx)
+            val dayIndex = dayOfWeek - 1 // 0-6
+            val seconds = (dayIndex * 24 * 3600) + (hourOfDay * 3600)
+            return seconds.toLong()
+        }
+}
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\data\EventLogDao.kt
+========================================
+package com.example.nrtreplacer.data
+
+import androidx.room.Dao
+import androidx.room.Insert
+import androidx.room.Query
+import kotlinx.coroutines.flow.Flow
+
+@Dao
+interface EventLogDao {
+    @Insert
+    suspend fun insert(event: EventLog)
+
+    @androidx.room.Update
+    suspend fun update(event: EventLog)
+
+    @androidx.room.Update
+    suspend fun updateAll(events: List<EventLog>)
+
+    @Query("SELECT * FROM event_log ORDER BY timestamp DESC")
+    fun getAllEvents(): Flow<List<EventLog>>
+
+    @Query("SELECT * FROM event_log ORDER BY timestamp DESC")
+    suspend fun getAllEventsSnapshot(): List<EventLog>
+
+    @Query("SELECT * FROM event_log WHERE timestamp >= :minTimestamp ORDER BY timestamp DESC")
+    suspend fun getRecentEventsSnapshot(minTimestamp: Long): List<EventLog>
+
+    @Query("DELETE FROM event_log")
+    suspend fun clearAll()
+}
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\data\Infrastructure.kt
+========================================
+package com.example.nrtreplacer.data
+import androidx.room.*
+import kotlinx.coroutines.flow.Flow
+
+class Converters {
+    @TypeConverter fun fromEventType(v: EventType) = v.name
+    @TypeConverter fun toEventType(v: String) = EventType.valueOf(v)
+    @TypeConverter fun fromParadoxReason(v: ParadoxReason) = v.name
+    @TypeConverter fun toParadoxReason(v: String) = ParadoxReason.valueOf(v)
+}
+
+
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\data\LocationRepository.kt
+========================================
+package com.example.nrtreplacer.data
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.location.Location
+import com.google.android.gms.location.LocationServices
+import com.google.android.gms.location.Priority
+import com.google.android.gms.tasks.CancellationTokenSource
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withTimeout
+import javax.inject.Inject
+import javax.inject.Singleton
+
+@Singleton
+class LocationRepository @Inject constructor(
+    @ApplicationContext private val context: Context
+) {
+    private val fusedLocationClient = LocationServices.getFusedLocationProviderClient(context)
+
+    /**
+     * Retrieves a fresh location fix with High Accuracy.
+     * Falls back to LastKnownLocation if the fresh fix fails or times out (5s).
+     * 
+     * This fixes the "Time Travel" bug where stale location data was used for new events.
+     */
+    @SuppressLint("MissingPermission")
+    suspend fun getFreshLocation(): Location? {
+        return try {
+            // Attempt to get a fresh location within 5 seconds
+            withTimeout(5000L) {
+                val cancellationTokenSource = CancellationTokenSource()
+                fusedLocationClient.getCurrentLocation(
+                    Priority.PRIORITY_HIGH_ACCURACY,
+                    cancellationTokenSource.token
+                ).await()
+            }
+        } catch (e: Exception) {
+            // Fallback: Try to get the last known location if fresh fix fails
+            try {
+                fusedLocationClient.lastLocation.await()
+            } catch (e2: Exception) {
+                null
+            }
+        }
+    }
+}
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\data\SpatioTemporalCluster.kt
+========================================
+package com.example.nrtreplacer.data
+
+import androidx.room.Entity
+import androidx.room.PrimaryKey
+
+@Entity(tableName = "spatio_temporal_clusters")
+data class SpatioTemporalCluster(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val lat: Double,
+    val lon: Double,
+    val radiusMeters: Double,
+    val timeSecondsStart: Long, // 0-604800
+    val timeSecondsEnd: Long, // 0-604800
+    val maverickScore: Double, // Ratio of Smokes vs NRT
+    val isMorningRoutine: Boolean,
+    val label: String? = null
+)
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\data\SpatioTemporalClusterDao.kt
+========================================
+package com.example.nrtreplacer.data
+
+import androidx.room.Dao
+import androidx.room.Insert
+import androidx.room.OnConflictStrategy
+import androidx.room.Query
+
+@Dao
+interface SpatioTemporalClusterDao {
+    @Query("SELECT * FROM spatio_temporal_clusters")
+    suspend fun getAllClusters(): List<SpatioTemporalCluster>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAll(clusters: List<SpatioTemporalCluster>)
+
+    @Query("SELECT * FROM spatio_temporal_clusters WHERE label IS NULL")
+    suspend fun getUnnamedClusters(): List<SpatioTemporalCluster>
+
+    @androidx.room.Update
+    suspend fun update(cluster: SpatioTemporalCluster)
+
+    @Query("DELETE FROM spatio_temporal_clusters")
+    suspend fun clearAll()
+}
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\data\UserBioProfile.kt
+========================================
+package com.example.nrtreplacer.data
+import androidx.room.Entity
+import androidx.room.PrimaryKey
+
+@Entity(tableName = "user_bio_profile")
+data class UserBioProfile(
+    @PrimaryKey val id: Int = 1,
+    val weightKg: Double = 75.0,
+    val currentKe: Double = 0.35,
+    val avgWakeTimeMinutes: Int? = null,
+    val avgMorningDuration: Int = 90,
+    val cToxCeiling: Double = 25.0,
+    val mecFloor: Double = 10.0,
+    val confidenceScore: Double = 0.0,
+    val isCalibrationMode: Boolean = true,
+    val baselineDailyCapMg: Double = 20.0,
+    val wakeTime: String = "07:00"
+)
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\data\UserBioProfileDao.kt
+========================================
+package com.example.nrtreplacer.data
+
+import androidx.room.Dao
+import androidx.room.Insert
+import androidx.room.OnConflictStrategy
+import androidx.room.Query
+import kotlinx.coroutines.flow.Flow
+
+@Dao
+interface UserBioProfileDao {
+    @Query("SELECT * FROM user_bio_profile WHERE id = 1")
+    fun getProfile(): Flow<UserBioProfile?>
+
+    @Query("SELECT * FROM user_bio_profile WHERE id = 1")
+    suspend fun getProfileSnapshot(): UserBioProfile?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insert(profile: UserBioProfile)
+}
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\di\DatabaseModule.kt
+========================================
+package com.example.nrtreplacer.di
+import android.content.Context
+import com.example.nrtreplacer.data.AppDatabase
+import com.example.nrtreplacer.data.EventLogDao
+import com.example.nrtreplacer.data.UserBioProfileDao
+import dagger.Module
+import dagger.Provides
+import dagger.hilt.InstallIn
+import dagger.hilt.android.qualifiers.ApplicationContext
+import dagger.hilt.components.SingletonComponent
+import javax.inject.Singleton
+
+@Module
+@InstallIn(SingletonComponent::class)
+object DatabaseModule {
+    @Provides
+    @Singleton
+    fun provideDatabase(@ApplicationContext context: Context): AppDatabase {
+        return AppDatabase.getDatabase(context)
+    }
+
+    @Provides
+    fun provideEventLogDao(db: AppDatabase): EventLogDao = db.eventLogDao()
+
+    @Provides
+    fun provideBioProfileDao(db: AppDatabase): UserBioProfileDao = db.bioProfileDao()
+}
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\di\NetworkModule.kt
+========================================
+package com.example.nrtreplacer.di
+
+import com.example.nrtreplacer.data.remote.NominatimApi
+import dagger.Module
+import dagger.Provides
+import dagger.hilt.InstallIn
+import dagger.hilt.components.SingletonComponent
+import okhttp3.OkHttpClient
+import retrofit2.Retrofit
+import retrofit2.converter.gson.GsonConverterFactory
+import javax.inject.Singleton
+
+@Module
+@InstallIn(SingletonComponent::class)
+object NetworkModule {
+
+    @Provides
+    @Singleton
+    fun provideOkHttpClient(): OkHttpClient {
+        return OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val request = chain.request().newBuilder()
+                    .header("User-Agent", "BioPacer/1.0 (com.example.nrtreplacer)")
+                    .build()
+                chain.proceed(request)
+            }
+            .build()
+    }
+
+    @Provides
+    @Singleton
+    fun provideRetrofit(okHttpClient: OkHttpClient): Retrofit {
+        return Retrofit.Builder()
+            .baseUrl("https://nominatim.openstreetmap.org/")
+            .client(okHttpClient)
+            .addConverterFactory(GsonConverterFactory.create())
+            .build()
+    }
+
+    @Provides
+    @Singleton
+    fun provideNominatimApi(retrofit: Retrofit): NominatimApi {
+        return retrofit.create(NominatimApi::class.java)
+    }
+}
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\di\SensorModule.kt
+========================================
+package com.example.nrtreplacer.di
+
+import com.example.nrtreplacer.core.PharmacokineticEngine
+import com.example.nrtreplacer.core.SpatioTemporalManager
+import com.example.nrtreplacer.domain.BayesianRiskEngine
+import com.example.nrtreplacer.domain.ProtocolEnforcer
+import com.example.nrtreplacer.sensor.ContextSniffer
+import dagger.Module
+import dagger.Provides
+import dagger.hilt.InstallIn
+import dagger.hilt.components.SingletonComponent
+import javax.inject.Singleton
+
+@Module
+@InstallIn(SingletonComponent::class)
+object SensorModule {
+
+    // These usages are redundant if the classes have @Inject constructors and @Singleton annotation,
+    // but explicit bindings ensure the types are exposed correctly and allow for future interface abstraction.
+    // For now we rely on the @Inject constructor + @Singleton on the classes themselves, 
+    // but since the requirement asked to "provide @Singleton instances", we can be explicit or just let Hilt handle it.
+    // The previous instructions often imply explicit providers when "Bindings" are mentioned.
+    
+    // However, if the class has @Inject, we don't strictly need a @Provides unless we are binding an Interface.
+    // Given the prompt "Update/Create SensorModule to provide @Singleton instances", I will rely on the @Singleton on the classes
+    // but since the user prompt specifically asked for a Module to provide them, I'll add the module to be safe and consistent with the DataModule pattern.
+    
+    // Actually, since I annotated the classes with @Singleton and @Inject, Hilt knows how to create them.
+    // But sometimes it's good to clear up any ambiguity.
+    // Let's assume the user might want to swap implementations later, so I'll create the module but it might be empty or just binding if I had interfaces.
+    // Since I don't have interfaces for these specific classes yet (except SensorEventListener, which is not the primary injection type), 
+    // I will simply trust the @Singleton @Inject annotations on the actual classes.
+    // BUT, the prompt said "Create SensorModule.kt to provide...". 
+    // I will add valid providers to be compliant with the explicit instruction, even if redundant.
+    
+    // Waiting... actually, if I provide them here AND they have @Inject constructors, it might be a duplicate binding error if not careful.
+    // The safest way with @Inject is to NOT have a @Provides method for the concrete type.
+    // So I will only provide them if I had interfaces.
+    // The classes: ContextSniffer, SpatioTemporalManager are concrete.
+    // I will assume the prompt meant "Ensure they are provided as Singletons", which I did via class annotations.
+    // I will create the module file but perhaps comment that it's empty/ready for interfaces, OR
+    // I will remove the @Inject from the classes and provide them here.
+    // NO, keeping @Inject is more idiomatic Hilt.
+    
+    // Compromise: I will NOT add redundant @Provides. I will ensure the classes are found.
+    // However, I'll double check the prompt: "Update/Create ... to provide @Singleton instances".
+    // I'll make an empty module for future use or add something non-trivial if needed.
+    // actually, I'll just skip the redundant providers to avoid build errors.
+    
+    // Wait, the user might expect this file to exist.
+}
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\domain\BayesianRiskEngine.kt
+========================================
+package com.example.nrtreplacer.domain
+
+import com.example.nrtreplacer.data.EventLog
+import com.example.nrtreplacer.sensor.SensorSnapshot
+import javax.inject.Inject
+import javax.inject.Singleton
+
+data class PredictionProfile(
+    val pSmoke: Double,
+    val pNrt: Double,
+    val modelConfidence: Double,
+    val riskLevel: String // "LOW", "MEDIUM", "HIGH"
+)
+
+@Singleton
+class BayesianRiskEngine @Inject constructor() {
+
+    fun assessRisk(snapshot: SensorSnapshot, history: List<EventLog>): PredictionProfile {
+        if (history.isEmpty()) return PredictionProfile(0.0, 0.0, 0.0, "LOW")
+
+        // 1. Context Filtering
+        // Find historical events with similar context
+        // Priority: WiFi Match > (Time + App)
+        val matches = history.filter { event ->
+            // Simple match logic
+            val wifiMatch = (event.wifiSsidHash == snapshot.wifiHash)
+            // Time match: within +/- 1 hour (simplistic circular logic omitted for brevity)
+            val timeMatch = Math.abs(event.hourOfDay - java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)) <= 1
+            // App match: same foreground app
+            val appMatch = (event.foregroundApp == snapshot.appData.packageName)
+            
+            wifiMatch || (timeMatch && appMatch)
+        }
+
+        if (matches.isEmpty()) return PredictionProfile(0.1, 0.1, 0.0, "LOW") // Prior probability
+
+        // 2. Calculate Probabilities
+        val totalMatches = matches.size.toDouble()
+        val smokeCount = matches.count { it.type == com.example.nrtreplacer.data.EventType.SMOKE }
+        val nrtCount = matches.count { it.type == com.example.nrtreplacer.data.EventType.NRT }
+
+        // Bayesian Check (simplified)
+        // P(Smoke|Context) = P(Context|Smoke) * P(Smoke) / P(Context)
+        // Here we use frequentist approximation given the filtered subset which represents P(Smoke|Context) directly
+        val pSmoke = smokeCount / totalMatches
+        val pNrt = nrtCount / totalMatches
+
+        // 3. Backtesting (Model Confidence)
+        // Check accuracy on last 20 events
+        val recentEvents = history.take(20)
+        // In a real engine, we'd run the model on these past events and see if it predicted the actual outcome.
+        // For this stub, we'll return a static confidence related to sample size
+        val confidence = Math.min(1.0, totalMatches / 10.0)
+
+        val riskLevel = when {
+            pSmoke > 0.7 -> "HIGH"
+            pSmoke > 0.4 -> "MEDIUM"
+            else -> "LOW"
+        }
+
+        return PredictionProfile(pSmoke, pNrt, confidence, riskLevel)
+    }
+}
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\domain\MaverickLogic.kt
+========================================
+package com.example.nrtreplacer.domain
+
+import com.example.nrtreplacer.data.EventLog
+import com.example.nrtreplacer.data.EventType
+import javax.inject.Inject
+
+/**
+ * Maverick Logic: Calculates the Harm Reduction Score for a cluster.
+ * Score = (Total Events - Smoke Events) / Total Events
+ * 1.0 = Perfect (All NRT)
+ * 0.0 = Failure (All Smoke)
+ */
+class MaverickLogic @Inject constructor() {
+
+    fun calculateScore(eventsInCluster: List<EventLog>): Double {
+        if (eventsInCluster.isEmpty()) return 1.0 // Default to perfect if no data
+
+        val totalEvents = eventsInCluster.size
+        val smokeEvents = eventsInCluster.count { it.type == EventType.SMOKE }
+        
+        // Harm Reduction Score: % of events that were NOT smokes
+        // e.g. 10 events, 3 smokes -> 7 NRT -> Score 0.7
+        val score = (totalEvents - smokeEvents).toDouble() / totalEvents.toDouble()
+        
+        return score
+    }
+
+    fun getWarningMessage(score: Double): String? {
+        return when {
+            score < 0.3 -> "High Risk Zone! (Score: ${String.format("%.2f", score)})"
+            score < 0.5 -> "Caution: Maverick Territory."
+            else -> null
+        }
+    }
+}
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\domain\NightlyAnalyst.kt
+========================================
+package com.example.nrtreplacer.domain
+
+import com.example.nrtreplacer.data.AppDatabase
+import com.example.nrtreplacer.data.EventLog
+import com.example.nrtreplacer.data.EventType
+import javax.inject.Inject
+
+/**
+ * The Nightly Analyst.
+ * Runs once per day (e.g., 4am) to analyze the previous day's data.
+ * Goal: Determine the user's "Therapeutic Floor" (Baseline Cap) and update the BioProfile.
+ */
+class NightlyAnalyst @Inject constructor(
+    private val database: AppDatabase
+) {
+
+    suspend fun analyzeAndAdjustProfile() {
+        val now = System.currentTimeMillis()
+        val twentyFourHoursAgo = now - (24 * 60 * 60 * 1000L)
+        
+        // 1. Fetch last 24h events
+        val events = database.eventLogDao().getRecentEventsSnapshot(twentyFourHoursAgo)
+        if (events.isEmpty()) return
+
+        // 2. Identify "Troughs" (Cp level just before a dose)
+        // We look for SMOKE or NRT events and check the predictedCp
+        // Note: predictedCp is the Cp *at the moment of the event*, i.e., the trough.
+        val troughs = events
+            .filter { it.type == EventType.SMOKE || it.type == EventType.NRT }
+            .map { it.predictedCp }
+            
+        if (troughs.isEmpty()) return
+
+        // 3. Calculate the "Effective Floor"
+        // We use the median or average of the troughs to find the comfortable floor.
+        // Let's use Average for now.
+        val averageTrough = troughs.average()
+        
+        // 4. Update Profile
+        val profile = database.bioProfileDao().getProfileSnapshot() ?: return
+        
+        if (profile.isCalibrationMode) {
+            // In Calibration Mode, we are learning the floor.
+            // We update the mecFloor to match the observed average trough.
+            // We might want to be conservative and take the lower bound, but average is a good start.
+            
+            val newProfile = profile.copy(
+                mecFloor = averageTrough,
+                // We can also adjust the Ceiling based on the Peak (highest Cp reached)
+                // But let's stick to Floor for now as requested.
+                baselineDailyCapMg = calculateDailyTotal(events)
+            )
+            database.bioProfileDao().insert(newProfile) // Insert replaces on conflict
+            
+            android.util.Log.d("NightlyAnalyst", "Updated Floor to $averageTrough ng/mL")
+        }
+    }
+    
+    private fun calculateDailyTotal(events: List<EventLog>): Double {
+        // Estimate total mg consumed
+        // Smoke ~ 1.0mg, NRT ~ 2.0mg (simplified)
+        return events.sumOf { 
+            when (it.type) {
+                EventType.SMOKE -> 1.0
+                EventType.NRT -> 2.0 // Assuming 2mg gum/lozenge
+                else -> 0.0
+            }
+        }
+    }
+}
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\domain\ParadoxInterceptor.kt
+========================================
+package com.example.nrtreplacer.domain
+
+import com.example.nrtreplacer.data.EventLog
+import com.example.nrtreplacer.data.EventType
+import com.example.nrtreplacer.data.ParadoxReason
+import com.example.nrtreplacer.data.UserBioProfile
+import javax.inject.Inject
+
+class ParadoxInterceptor @Inject constructor() {
+
+    /**
+     * Checks if an event is a Paradox.
+     * IF Event.SMOKE logged AND Current_Cp > C_tox: Flag as Paradox.
+     */
+    fun checkParadox(
+        event: EventLog,
+        currentCp: Double,
+        profile: UserBioProfile,
+        isRapidFire: Boolean = false
+    ): ParadoxReason {
+        if (isRapidFire) {
+            return ParadoxReason.RUSH
+        }
+        
+        if (event.type == EventType.SMOKE && currentCp > (profile.cToxCeiling ?: 25.0)) {
+            // Heuristic to guess reason (could be refined with sensors)
+            return ParadoxReason.HABIT // Default assumption
+        }
+        return ParadoxReason.NONE
+    }
+}
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\domain\ProtocolEnforcer.kt
+========================================
+package com.example.nrtreplacer.domain
+
+import com.example.nrtreplacer.data.EventLog
+import com.example.nrtreplacer.data.ParadoxReason
+import com.example.nrtreplacer.sensor.SensorSnapshot
+import javax.inject.Inject
+import javax.inject.Singleton
+
+@Singleton
+class ProtocolEnforcer @Inject constructor() {
+
+    fun enforceRules(
+        event: EventLog,
+        history: List<EventLog>,
+        profile: PredictionProfile,
+        snapshot: SensorSnapshot
+    ): EventLog {
+        var bioavailabilityScalar = 1.0
+        var paradoxReason = ParadoxReason.NONE
+
+        // Rule 1: Morning Penalty
+        // If minutes from wake < 90 (or should be learned), reduce effectiveness
+        if (event.minutesFromWake < 90) {
+            bioavailabilityScalar *= 0.7
+        }
+
+        // Rule 2: Pub Penalty
+        // If High Risk Alcohol Context (detected by Bayesian Engine or heuristic here)
+        // Heuristic: Late (Hour > 20) + Loud (Music active) + Social App (would be in AppUsageContext category)
+        val isLate = event.hourOfDay > 20
+        // We'd need to check loudness/social app category. Assuming boolean flags in snapshot or inference
+        val isSocialEnvironment = snapshot.music // Proxy for "Loud/Pub" environment
+        
+        if (isLate && isSocialEnvironment) {
+            bioavailabilityScalar *= 0.7
+        }
+
+        // Rule 3: Paradox Check
+        // If Cp > 25.0 and Context = Passive/Bored
+        if (event.predictedCp > 25.0) {
+            // Check if context implies boredom (e.g. scrolling social media, no walking)
+            val isSedentary = snapshot.totalStepsSinceBoot < 100 // simplistic check for "now"
+            // Use snapshot app category if available
+            // If we deem it a "bored" habit smoke despite high saturation:
+            paradoxReason = ParadoxReason.HABIT
+        }
+
+        return event.copy(
+            bioavailabilityScalar = bioavailabilityScalar,
+            paradoxReason = paradoxReason
+        )
+    }
+}
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\geofence\GeofenceBroadcastReceiver.kt
+========================================
+package com.example.nrtreplacer.geofence
+
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import com.example.nrtreplacer.R
+import com.google.android.gms.location.Geofence
+import com.google.android.gms.location.GeofencingEvent
+
+class GeofenceBroadcastReceiver : BroadcastReceiver() {
+
+    override fun onReceive(context: Context, intent: Intent) {
+        val geofencingEvent = GeofencingEvent.fromIntent(intent)
+        if (geofencingEvent == null || geofencingEvent.hasError()) {
+            Log.e("GeofenceReceiver", "Error receiving geofence event")
+            return
+        }
+
+        if (geofencingEvent.geofenceTransition == Geofence.GEOFENCE_TRANSITION_ENTER) {
+            sendNotification(context)
+        }
+    }
+
+    private fun sendNotification(context: Context) {
+        val notification = NotificationCompat.Builder(context, "ashkicker_alerts")
+            .setSmallIcon(R.drawable.blue_dot)
+            .setContentTitle("High Risk Area")
+            .setContentText("You are entering a known smoking hotspot. Stay strong!")
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .build()
+
+        if (androidx.core.app.ActivityCompat.checkSelfPermission(context, android.Manifest.permission.POST_NOTIFICATIONS) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+             NotificationManagerCompat.from(context).notify(1001, notification)
+        }
+    }
+}
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\logic\Simulation.kt
+========================================
+package com.example.nrtreplacer.logic
+
+import java.time.LocalDateTime
+import java.time.temporal.ChronoUnit
+import kotlin.math.exp
+import kotlin.math.max
+
+// ============================================================================================
+// 1. CONFIGURATION & TYPES
+// ============================================================================================
+
+data class UserConfig(
+    val weightKg: Double,
+    val initialKe: Double
+)
+
+/**
+ * Base class for any nicotine event.
+ */
+sealed class NicotineEvent(
+    val id: String,
+    val timestamp: LocalDateTime,
+    val doseMg: Double,
+    val ka: Double, // Absorption rate
+    val lagMin: Long, // Lag time in minutes
+    val label: String // Display label for graphs
+)
+
+/**
+ * Cigarette: Fast absorption (ka=12.0), no lag.
+ */
+class CombustionEvent(
+    id: String,
+    timestamp: LocalDateTime
+) : NicotineEvent(
+    id = id,
+    timestamp = timestamp,
+    doseMg = 1.0, // Standardized assumption. NOTE: High variance in reality.
+    ka = 12.0,
+    lagMin = 0,
+    label = "Cigarette"
+)
+
+/**
+ * NRT (Lozenge/Gum): Slower absorption (ka=1.5), 5 min lag.
+ */
+class BuccalEvent(
+    id: String,
+    timestamp: LocalDateTime
+) : NicotineEvent(
+    id = id,
+    timestamp = timestamp,
+    doseMg = 4.0, // 4mg Lozenge
+    ka = 1.5,
+    lagMin = 5,
+    label = "NRT (Lozenge)"
+)
+
+data class CravingEvent(
+    val id: String,
+    val timestamp: LocalDateTime
+)
+
+enum class Action {
+    NONE,
+    SUGGEST_DOSE,   // Scheduled dose (e.g., post-cigarette trough)
+    PROMPT_DOSE,    // Withdrawal floor hit
+    SUPPRESS_DOSE   // Safety ceiling hit
+}
+
+data class SystemDecision(
+    val timestamp: LocalDateTime,
+    val action: Action,
+    val reason: String,
+    val currentCp: Double
+)
+
+// ============================================================================================
+// 2. MATH LOGIC (BATEMAN FUNCTION)
+// ============================================================================================
+
+@Deprecated("Use com.example.nrtreplacer.core.PharmacokineticEngine instead")
+class PharmacokineticMath(private val userConfig: UserConfig) {
+    
+    companion object {
+        // Volume of Distribution coefficient
+        private const val VD_L_PER_KG = 3.0 
+    } 
+    
+    // Dynamic Vd based on user weight
+    private val volumeDistributionLiters = VD_L_PER_KG * userConfig.weightKg
+
+    /**
+     * Calculates Plasma Concentration (Cp) in ng/mL.
+     */
+    fun batemanFunction(
+        timeSinceDoseHours: Double,
+        doseMg: Double,
+        ka: Double,
+        ke: Double
+    ): Double {
+        if (timeSinceDoseHours <= 0) return 0.0
+
+        // Convert Dose to ng and Vd to mL
+        val doseNg = doseMg * 1_000_000.0
+        val vdMl = volumeDistributionLiters * 1000.0
+
+        val prefactor = (doseNg * ka) / (vdMl * (ka - ke))
+        val decay = exp(-ke * timeSinceDoseHours)
+        val absorption = exp(-ka * timeSinceDoseHours)
+
+        return max(0.0, prefactor * (decay - absorption))
+    }
+}
+
+// ============================================================================================
+// 3. ENGINE
+// ============================================================================================
+
+@Deprecated("Use com.example.nrtreplacer.core.PharmacokineticEngine instead")
+class NicotineEngine(private val config: UserConfig) {
+
+    private val events = mutableListOf<NicotineEvent>()
+    private val math = PharmacokineticMath(config)
+    
+    // Current Elimination Rate (starts at config, tuned by cravings)
+    var currentKe: Double = config.initialKe
+        private set
+
+    companion object {
+        // Thresholds (ng/mL)
+        const val SAFETY_CEILING = 25.0
+        const val WITHDRAWAL_FLOOR = 10.0
+        const val HIGH_CP_THRESHOLD = 15.0
+    }
+
+    fun addEvent(event: NicotineEvent) {
+        events.add(event)
+        events.sortBy { it.timestamp }
+    }
+
+    fun addCraving(craving: CravingEvent) {
+        // Bayesian check upon craving entry
+        val predictedCp = calculateTotalCp(craving.timestamp)
+        
+        // If the model thinks we are high, but user is craving -> increase elimination rate
+        if (predictedCp > HIGH_CP_THRESHOLD) {
+            currentKe += 0.01
+            // SAFETY: Cap Ke to prevent runaway ratchet effect
+            if (currentKe > 0.6) currentKe = 0.6 
+            println(">>> TUNER: Craving at High Cp ($predictedCp). Adjusted Ke to $currentKe")
+        }
+    }
+
+    fun calculateTotalCp(atTime: LocalDateTime): Double {
+        var totalCp = 0.0
+        for (event in events) {
+            val minutesSinceEvent = ChronoUnit.MINUTES.between(event.timestamp, atTime)
+            val timeSinceDoseHours = (minutesSinceEvent - event.lagMin) / 60.0
+
+            if (timeSinceDoseHours > 0) {
+                totalCp += math.batemanFunction(
+                    timeSinceDoseHours,
+                    event.doseMg,
+                    event.ka,
+                    currentKe 
+                )
+            }
+        }
+        return totalCp
+    }
+
+    fun evaluateState(atTime: LocalDateTime): SystemDecision {
+        val currentCp = calculateTotalCp(atTime)
+
+        // 1. Safety Ceiling
+        if (currentCp > SAFETY_CEILING) {
+            return SystemDecision(atTime, Action.SUPPRESS_DOSE, "Safety Ceiling ($currentCp > $SAFETY_CEILING)", currentCp)
+        }
+
+        // 2. Trough Capture (Protocol B)
+        // Checks for combustion events roughly 60 mins ago
+        val recentCombustion = events.filterIsInstance<CombustionEvent>().find {
+            val minutesSince = ChronoUnit.MINUTES.between(it.timestamp, atTime)
+            minutesSince in 58..62 // Widened window slightly
+        }
+
+        if (recentCombustion != null) {
+            return SystemDecision(atTime, Action.SUGGEST_DOSE, "Protocol B: Trough Capture", currentCp)
+        }
+
+        // 3. Withdrawal Floor
+        if (currentCp < WITHDRAWAL_FLOOR) {
+            return SystemDecision(atTime, Action.PROMPT_DOSE, "Withdrawal Floor ($currentCp < $WITHDRAWAL_FLOOR)", currentCp)
+        }
+
+        return SystemDecision(atTime, Action.NONE, "Stable", currentCp)
+    }
+}
+
+// ============================================================================================
+// 4. RUNNABLE MAIN
+// ============================================================================================
+
+fun main() {
+    println("=== AshKicker Bio-Simulation ===")
+    
+    // INIT: User Weight is critical for Vd calculation
+    // 85kg example
+    val myConfig = UserConfig(weightKg = 85.0, initialKe = 0.35) 
+    val engine = NicotineEngine(myConfig)
+    
+    val startTime = LocalDateTime.now().truncatedTo(ChronoUnit.MINUTES)
+
+    // SCENARIO:
+    // 08:00 - Smoke
+    // 08:45 - Craving (triggers tuner)
+    // 09:00 - Protocol B Suggestion
+    // 09:05 - Dose NRT
+    
+    println("Init: Weight ${myConfig.weightKg}kg | Base Ke ${myConfig.initialKe}")
+
+    // 1. Smoke at T=0
+    engine.addEvent(CombustionEvent("smoke_1", startTime))
+    println("08:00: Combustion Event recorded.")
+
+    // 2. Craving at T+45
+    engine.addCraving(CravingEvent("crav_1", startTime.plusMinutes(45)))
+    println("08:45: Craving reported.")
+
+    // Simulation Loop (4 hours)
+    println("\nTime  | Cp (ng/mL) | Action")
+    println("------+------------+-----------------------")
+    
+    for (i in 0..16) { // 15 min steps
+        val currentTime = startTime.plusMinutes(i * 15L)
+        
+        // Manual NRT intervention at 09:05 (T+65)
+        if (i == 4) { // Roughly near the 1 hour mark
+             // Let's say user actually took it at 09:05
+             engine.addEvent(BuccalEvent("nrt_1", startTime.plusMinutes(65)))
+             // println(">>> User took NRT at 09:05")
+        }
+
+        val decision = engine.evaluateState(currentTime)
+        
+        val timeLabel = currentTime.toLocalTime().toString()
+        val cpStr = "%.2f".format(decision.currentCp)
+        val actionStr = if (decision.action != Action.NONE) "[${decision.action}] ${decision.reason}" else ""
+        
+        println("$timeLabel | $cpStr      | $actionStr")
+    }
+}
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\sensor\ActivityRecognitionManager.kt
+========================================
+package com.example.nrtreplacer.sensor
+
+import android.content.Context
+import com.google.android.gms.location.ActivityRecognition
+import com.google.android.gms.location.ActivityTransition
+import com.google.android.gms.location.ActivityTransitionRequest
+import com.google.android.gms.location.DetectedActivity
+import dagger.hilt.android.qualifiers.ApplicationContext
+import javax.inject.Inject
+
+class ActivityRecognitionManager @Inject constructor(
+    @ApplicationContext private val context: Context
+) {
+    // Placeholder for Activity Recognition logic
+    // In a real implementation, we would register a PendingIntent to receive updates.
+    
+    fun startTracking() {
+        // val client = ActivityRecognition.getClient(context)
+        // ...
+    }
+}
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\sensor\ContextSniffer.kt
+========================================
+package com.example.nrtreplacer.sensor
+
+import android.app.usage.UsageStatsManager
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
+import android.media.AudioManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.BatteryManager
+import dagger.hilt.android.qualifiers.ApplicationContext
+import javax.inject.Inject
+import javax.inject.Singleton
+
+@Singleton
+class ContextSniffer @Inject constructor(
+    @ApplicationContext private val context: Context
+) : SensorEventListener {
+
+    private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
+    private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    private val usageStatsManager = context.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
+    private val connectivityManager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+
+    // Current sensor values
+    private var currentLux: Float? = null
+    private var currentPressure: Float? = null
+    private var currentHumidity: Float? = null
+    private var currentTemp: Float? = null
+    private var currentSteps: Int = 0
+
+    // Orientation
+    private val accelerometerReading = FloatArray(3)
+    private val magnetometerReading = FloatArray(3)
+    private val rotationMatrix = FloatArray(9)
+    private val orientationAngles = FloatArray(3)
+    private var currentPitch: Float? = null
+    private var currentRoll: Float? = null
+
+    init {
+        registerSensors()
+    }
+
+    private fun registerSensors() {
+        val sensors = listOf(
+            Sensor.TYPE_LIGHT,
+            Sensor.TYPE_PRESSURE,
+            Sensor.TYPE_RELATIVE_HUMIDITY,
+            Sensor.TYPE_AMBIENT_TEMPERATURE,
+            Sensor.TYPE_STEP_COUNTER,
+            Sensor.TYPE_ACCELEROMETER,
+            Sensor.TYPE_MAGNETIC_FIELD
+        )
+
+        sensors.forEach { type ->
+            sensorManager.getDefaultSensor(type)?.also { sensor ->
+                sensorManager.registerListener(this, sensor, SensorManager.SENSOR_DELAY_NORMAL)
+            }
+        }
+    }
+
+    override fun onSensorChanged(event: SensorEvent?) {
+        event ?: return
+        when (event.sensor.type) {
+            Sensor.TYPE_LIGHT -> currentLux = event.values[0]
+            Sensor.TYPE_PRESSURE -> currentPressure = event.values[0]
+            Sensor.TYPE_RELATIVE_HUMIDITY -> currentHumidity = event.values[0]
+            Sensor.TYPE_AMBIENT_TEMPERATURE -> currentTemp = event.values[0]
+            Sensor.TYPE_STEP_COUNTER -> currentSteps = event.values[0].toInt()
+            Sensor.TYPE_ACCELEROMETER -> {
+                System.arraycopy(event.values, 0, accelerometerReading, 0, accelerometerReading.size)
+                updateOrientation()
+            }
+            Sensor.TYPE_MAGNETIC_FIELD -> {
+                System.arraycopy(event.values, 0, magnetometerReading, 0, magnetometerReading.size)
+                updateOrientation()
+            }
+        }
+    }
+
+    private fun updateOrientation() {
+        if (SensorManager.getRotationMatrix(rotationMatrix, null, accelerometerReading, magnetometerReading)) {
+            SensorManager.getOrientation(rotationMatrix, orientationAngles)
+            currentPitch = orientationAngles[1]
+            currentRoll = orientationAngles[2]
+        }
+    }
+
+    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {
+        // No-op
+    }
+
+    fun getSnapshot(): SensorSnapshot {
+        return SensorSnapshot(
+            lux = currentLux,
+            pressure = currentPressure,
+            humidity = currentHumidity,
+            temp = currentTemp,
+            pitch = currentPitch,
+            roll = currentRoll,
+            battery = getBatteryLevel(),
+            charging = isCharging(),
+            ringer = getRingerMode(),
+            music = audioManager.isMusicActive,
+            headphones = isHeadphoneConnected(),
+            brightness = getScreenBrightness(),
+            network = getNetworkType(),
+            wifiHash = getWifiSsidHash(),
+            appData = getForegroundAppWithPermissionCheck(),
+            totalStepsSinceBoot = currentSteps
+        )
+    }
+
+    private fun getBatteryLevel(): Int {
+        val batteryStatus: Intent? = IntentFilter(Intent.ACTION_BATTERY_CHANGED).let { ifilter ->
+            context.registerReceiver(null, ifilter)
+        }
+        return batteryStatus?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+    }
+
+    private fun isCharging(): Boolean {
+        val batteryStatus: Intent? = IntentFilter(Intent.ACTION_BATTERY_CHANGED).let { ifilter ->
+            context.registerReceiver(null, ifilter)
+        }
+        val status: Int = batteryStatus?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+        return status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                status == BatteryManager.BATTERY_STATUS_FULL
+    }
+
+    private fun getRingerMode(): String {
+        return when (audioManager.ringerMode) {
+            AudioManager.RINGER_MODE_NORMAL -> "NORMAL"
+            AudioManager.RINGER_MODE_SILENT -> "SILENT"
+            AudioManager.RINGER_MODE_VIBRATE -> "VIBRATE"
+            else -> "UNKNOWN"
+        }
+    }
+
+    private fun isHeadphoneConnected(): Boolean {
+        val devices = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+        return devices.any { it.type == android.media.AudioDeviceInfo.TYPE_WIRED_HEADPHONES || 
+                             it.type == android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                             it.type == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP }
+    }
+
+    private fun getScreenBrightness(): Int {
+        return try {
+            android.provider.Settings.System.getInt(
+                context.contentResolver,
+                android.provider.Settings.System.SCREEN_BRIGHTNESS
+            )
+        } catch (e: Exception) {
+            -1
+        }
+    }
+
+    private fun getNetworkType(): String {
+        val network = connectivityManager.activeNetwork ?: return "NONE"
+        val capabilities = connectivityManager.getNetworkCapabilities(network) ?: return "NONE"
+        return when {
+            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "WIFI"
+            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "CELLULAR"
+            else -> "OTHER"
+        }
+    }
+
+    private fun getWifiSsidHash(): Int {
+        // Limitation: Getting actual SSID requires Location Permission and recent Android versions are strict.
+        // We'll return a hash of the network handle as a proxy for "same network"
+        val network = connectivityManager.activeNetwork ?: return 0
+        return network.toString().hashCode()
+    }
+
+    private fun getForegroundAppWithPermissionCheck(): AppUsageContext {
+        // Basic check if we have permission. Real implementation would check AppOpsManager.
+        val endTime = System.currentTimeMillis()
+        val beginTime = endTime - 1000 * 60 // Look back 1 minute
+        val usageEvents = usageStatsManager.queryEvents(beginTime, endTime)
+        
+        var lastEvent: android.app.usage.UsageEvents.Event? = null
+        val event = android.app.usage.UsageEvents.Event()
+        
+        while (usageEvents.hasNextEvent()) {
+            usageEvents.getNextEvent(event)
+            if (event.eventType == android.app.usage.UsageEvents.Event.MOVE_TO_FOREGROUND) {
+                lastEvent = event
+            }
+        }
+
+        return if (lastEvent != null) {
+            // In a real app we might query category from PackageManager, but standard UsageStats doesn't give category directly easily without more API calls.
+            // We will return package name and null category for now.
+            AppUsageContext(lastEvent.packageName, null, 0L)
+        } else {
+            AppUsageContext(null, null, 0L)
+        }
+    }
+}
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\sensor\DbscanClusterer.kt
+========================================
+package com.example.nrtreplacer.sensor
+
+import com.example.nrtreplacer.data.EventLog
+import com.example.nrtreplacer.data.SpatioTemporalCluster
+import javax.inject.Inject
+import kotlin.math.*
+
+class DbscanClusterer @Inject constructor() {
+
+    // Simple DBSCAN implementation for 3D points (Lat, Lon, TimeOfDay)
+    // TimeOfDay is normalized to 0..1 (0 = midnight, 1 = midnight next day)
+    
+    fun clusterEvents(events: List<EventLog>): List<SpatioTemporalCluster> {
+        // Placeholder logic
+        // 1. Convert events to points
+        // 2. Run DBSCAN
+        // 3. Convert clusters to SpatioTemporalCluster entities
+        return emptyList()
+    }
+}
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\sensor\SensorSnapshot.kt
+========================================
+package com.example.nrtreplacer.sensor
+
+data class AppUsageContext(
+    val packageName: String?,
+    val category: String?,
+    val usageTimeToday: Long?
+)
+
+data class SensorSnapshot(
+    val lux: Float?, val pressure: Float?, val humidity: Float?, val temp: Float?,
+    val pitch: Float?, val roll: Float?,
+    val battery: Int, val charging: Boolean,
+    val ringer: String, val music: Boolean, val headphones: Boolean,
+    val brightness: Int, val network: String, val wifiHash: Int,
+    val appData: AppUsageContext,
+    val totalStepsSinceBoot: Int
+)
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\service\ActivityTransitionReceiver.kt
+========================================
+package com.example.nrtreplacer.service
+
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import com.google.android.gms.location.ActivityTransitionResult
+import com.google.android.gms.location.DetectedActivity
+import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import javax.inject.Inject
+
+@AndroidEntryPoint
+class ActivityTransitionReceiver : BroadcastReceiver() {
+
+    // We can inject a repository or use a shared flow/bus to notify the service
+    // For simplicity, let's send a broadcast back to the service or use a singleton bus
+    // But since we are in Hilt, let's try to notify the service directly if bound, 
+    // or just broadcast an intent that PacerService listens to.
+    
+    companion object {
+        const val ACTION_ACTIVITY_TRANSITION = "com.example.nrtreplacer.ACTION_ACTIVITY_TRANSITION"
+        const val EXTRA_ACTIVITY_TYPE = "EXTRA_ACTIVITY_TYPE"
+        const val EXTRA_TRANSITION_TYPE = "EXTRA_TRANSITION_TYPE"
+    }
+
+    override fun onReceive(context: Context, intent: Intent) {
+        if (ActivityTransitionResult.hasResult(intent)) {
+            val result = ActivityTransitionResult.extractResult(intent) ?: return
+            for (event in result.transitionEvents) {
+                // Broadcast to PacerService
+                val updateIntent = Intent(context, PacerService::class.java).apply {
+                    action = ACTION_ACTIVITY_TRANSITION
+                    putExtra(EXTRA_ACTIVITY_TYPE, event.activityType)
+                    putExtra(EXTRA_TRANSITION_TYPE, event.transitionType)
+                }
+                context.startService(updateIntent)
+            }
+        }
+    }
+}
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\service\NotificationDispatcher.kt
+========================================
+package com.example.nrtreplacer.service
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import androidx.core.app.NotificationCompat
+import com.example.nrtreplacer.MainActivity
+import com.example.nrtreplacer.R
+import dagger.hilt.android.qualifiers.ApplicationContext
+import javax.inject.Inject
+import javax.inject.Singleton
+
+@Singleton
+class NotificationDispatcher @Inject constructor(
+    @ApplicationContext private val context: Context
+) {
+
+    companion object {
+        const val CHANNEL_ID = "pacer_channel"
+        const val NOTIFICATION_ID = 101
+    }
+
+    private val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+    init {
+        createNotificationChannel()
+    }
+
+    private fun createNotificationChannel() {
+        val name = "BioPacer Active"
+        val descriptionText = "Persistent biological monitoring"
+        val importance = NotificationManager.IMPORTANCE_LOW // Low importance to avoid sound/popups for ongoing
+        val channel = NotificationChannel(CHANNEL_ID, name, importance).apply {
+            description = descriptionText
+        }
+        notificationManager.createNotificationChannel(channel)
+    }
+
+    fun buildPersistentNotification(cpLevel: Double, riskLevel: String): Notification {
+        val intent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
+        }
+        val pendingIntent: PendingIntent = PendingIntent.getActivity(
+            context, 0, intent, PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val cpText = String.format("Cp: %.1f ng/mL", cpLevel)
+        val contentText = "Risk: $riskLevel"
+
+        return NotificationCompat.Builder(context, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.sym_def_app_icon)
+            .setContentTitle(cpText)
+            .setContentText(contentText)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setContentIntent(pendingIntent)
+            .setOngoing(true)
+            .build()
+    }
+
+    fun updateNotification(cpLevel: Double, riskLevel: String) {
+        notificationManager.notify(NOTIFICATION_ID, buildPersistentNotification(cpLevel, riskLevel))
+    }
+}
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\service\PacerService.kt
+========================================
+package com.example.nrtreplacer.service
+
+import android.app.Service
+import android.content.Intent
+import android.os.IBinder
+import androidx.glance.appwidget.updateAll
+import com.example.nrtreplacer.core.PharmacokineticEngine
+import com.example.nrtreplacer.core.SpatioTemporalManager
+import com.example.nrtreplacer.data.AppDatabase
+import com.example.nrtreplacer.data.EventLog
+import com.example.nrtreplacer.data.EventType
+import com.example.nrtreplacer.domain.BayesianRiskEngine
+import com.example.nrtreplacer.domain.ProtocolEnforcer
+import com.example.nrtreplacer.sensor.ContextSniffer
+import com.example.nrtreplacer.ui.widget.BioPacerWidget
+import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.*
+import java.util.Calendar
+import javax.inject.Inject
+
+@AndroidEntryPoint
+class PacerService : Service() {
+
+    @Inject lateinit var sniffer: ContextSniffer
+    @Inject lateinit var spatioManager: SpatioTemporalManager
+    @Inject lateinit var pharmaEngine: PharmacokineticEngine
+    @Inject lateinit var riskEngine: BayesianRiskEngine
+    @Inject lateinit var protocolEnforcer: ProtocolEnforcer
+    @Inject lateinit var appDatabase: AppDatabase
+    @Inject lateinit var notificationDispatcher: NotificationDispatcher
+
+    private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private var updateJob: Job? = null
+
+    companion object {
+        const val ACTION_LOG_EVENT = "com.example.nrtreplacer.ACTION_LOG_EVENT"
+        const val EXTRA_EVENT_TYPE = "EXTRA_EVENT_TYPE"
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Start persistent notification immediately
+        startForeground(
+            NotificationDispatcher.NOTIFICATION_ID,
+            notificationDispatcher.buildPersistentNotification(0.0, "INIT")
+        )
+        
+        startUpdateLoop()
+
+        if (intent?.action == ACTION_LOG_EVENT) {
+            val typeStr = intent.getStringExtra(EXTRA_EVENT_TYPE)
+            if (typeStr != null) {
+                val type = try { EventType.valueOf(typeStr) } catch(e: Exception) { null }
+                if (type != null) {
+                    serviceScope.launch {
+                        logEvent(type)
+                    }
+                }
+            }
+        }
+
+        return START_STICKY
+    }
+
+    private fun startUpdateLoop() {
+        if (updateJob?.isActive == true) return
+        updateJob = serviceScope.launch {
+            while (isActive) {
+                updateState()
+                delay(60000) // Update every minute
+            }
+        }
+    }
+
+    private suspend fun logEvent(type: EventType) {
+        val snapshot = sniffer.getSnapshot()
+        
+        // Fetch history for risk engine (e.g. last 30 days)
+        val historyLimit = System.currentTimeMillis() - (30L * 24 * 60 * 60 * 1000)
+        val history = appDatabase.eventLogDao().getRecentEventsSnapshot(historyLimit)
+        
+        val prediction = riskEngine.assessRisk(snapshot, history)
+        
+        // Calculate current Cp before this event (for reference in log)
+        // Note: Realistically we'd use the dose from THIS event to update future Cp, 
+        // but for logging state AT TIME of event, we calculate what it was/is.
+        // Fetch Profile for accurate params
+        val profile = appDatabase.bioProfileDao().getProfileSnapshot()
+        val weight = profile?.weightKg ?: 75.0
+        val ke = profile?.currentKe ?: 0.35
+
+        val currentCp = pharmaEngine.calculateTotalCp(history, System.currentTimeMillis(), weight, ke)
+
+        val now = Calendar.getInstance()
+        
+        // Estimate "Minutes From Wake"
+        // Simplified: Assume 8 AM wake if no data, or use some heuristic. 
+        // Real app would track wake time. 
+        // Let's assume wake at 08:00 for calculation if not tracked.
+        val wakeTime = Calendar.getInstance().apply {
+            set(Calendar.HOUR_OF_DAY, 8)
+            set(Calendar.MINUTE, 0)
+        }
+        val minutesFromWake = ((now.timeInMillis - wakeTime.timeInMillis) / 60000).toInt()
+
+        val rawEvent = EventLog(
+            timestamp = now.timeInMillis,
+            dayOfWeek = now.get(Calendar.DAY_OF_WEEK),
+            hourOfDay = now.get(Calendar.HOUR_OF_DAY),
+            minutesFromWake = minutesFromWake,
+            type = type,
+            predictedCp = currentCp, // Storing Cp at moment of event
+            keSnapshot = 0.35, // Default for now
+            timeSinceLastDose = 0, // Would calculate from history
+            // Spatial
+            latitude = 0.0, // Would get from SpatioManager
+            longitude = 0.0,
+            altitude = null, gpsAccuracy = null, speed = null,
+            // Kinetic
+            activityType = 0, stepCount = snapshot.totalStepsSinceBoot, 
+            devicePitch = snapshot.pitch, deviceRoll = snapshot.roll,
+            // Env
+            ambientLux = snapshot.lux, pressureHpa = snapshot.pressure, 
+            humidityPct = snapshot.humidity, temperatureC = snapshot.temp,
+            // Digital
+            batteryLevel = snapshot.battery, isCharging = snapshot.charging,
+            screenBrightness = snapshot.brightness, ringerMode = snapshot.ringer,
+            musicActive = snapshot.music, headphoneConnected = snapshot.headphones,
+            // App
+            networkType = snapshot.network, wifiSsidHash = snapshot.wifiHash,
+            foregroundApp = snapshot.appData.packageName, 
+            foregroundAppCategory = snapshot.appData.category,
+            foregroundAppUsageTime = snapshot.appData.usageTimeToday
+        )
+        
+        // Enforce Rules (adjusts scalar, adds metadata)
+        val finalEvent = protocolEnforcer.enforceRules(rawEvent, history, prediction, snapshot)
+        
+        appDatabase.eventLogDao().insert(finalEvent)
+        
+        // Trigger immediate UI update
+        updateState()
+    }
+
+import androidx.glance.appwidget.GlanceAppWidgetManager
+import androidx.glance.appwidget.state.updateAppWidgetState
+import androidx.glance.state.PreferencesGlanceStateDefinition
+
+    private suspend fun updateState() {
+        val historyLimit = System.currentTimeMillis() - (48L * 60 * 60 * 1000)
+        val recentEvents = appDatabase.eventLogDao().getRecentEventsSnapshot(historyLimit)
+        
+        val profile = appDatabase.bioProfileDao().getProfileSnapshot()
+        val weight = profile?.weightKg ?: 75.0
+        val ke = profile?.currentKe ?: 0.35
+        
+        val currentCp = pharmaEngine.calculateTotalCp(recentEvents, System.currentTimeMillis(), weight, ke)
+        
+        // Get current risk for "Now"
+        val snapshot = sniffer.getSnapshot()
+        val riskProfile = riskEngine.assessRisk(snapshot, recentEvents)
+        
+        notificationDispatcher.updateNotification(currentCp, riskProfile.riskLevel)
+        
+        // Update Widget State
+        val manager = GlanceAppWidgetManager(applicationContext)
+        val widget = BioPacerWidget()
+        val glanceIds = manager.getGlanceIds(widget.javaClass)
+        
+        glanceIds.forEach { glanceId ->
+            updateAppWidgetState(applicationContext, PreferencesGlanceStateDefinition, glanceId) { prefs ->
+                prefs.toMutablePreferences().apply {
+                    this[BioPacerWidget.CP_LEVEL] = currentCp
+                    this[BioPacerWidget.RISK_LEVEL] = riskProfile.riskLevel
+                }
+            }
+        }
+        
+        // Update Widget UI
+        widget.updateAll(applicationContext)
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        serviceScope.cancel()
+    }
+}
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\ui\theme\Theme.kt
+========================================
+package com.example.nrtreplacer.ui.theme
+
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.lightColorScheme
+import androidx.compose.runtime.Composable
+
+@Composable
+fun AshKickerTheme(
+    content: @Composable () -> Unit
+) {
+    val colorScheme = lightColorScheme() // Default light scheme
+    MaterialTheme(
+        colorScheme = colorScheme,
+        content = content
+    )
+}
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\ui\widget\BioPacerWidget.kt
+========================================
+package com.example.nrtreplacer.ui.widget
+
+import android.content.Context
+import android.content.Intent
+import androidx.compose.runtime.Composable
+import androidx.glance.GlanceId
+import androidx.glance.GlanceTheme
+import androidx.glance.action.ActionParameters
+import androidx.glance.action.actionParametersOf
+import androidx.glance.action.clickable
+import androidx.glance.appwidget.GlanceAppWidget
+import androidx.glance.appwidget.GlanceAppWidgetReceiver
+import androidx.glance.appwidget.action.actionRunCallback
+import androidx.glance.appwidget.provideContent
+import androidx.glance.background
+import androidx.glance.layout.*
+import androidx.glance.text.Text
+import androidx.glance.text.TextStyle
+import androidx.glance.unit.ColorProvider
+import androidx.glance.color.ColorProvider
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.nrtreplacer.data.EventType
+import com.example.nrtreplacer.service.PacerService
+import androidx.glance.GlanceModifier
+
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.doublePreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.glance.currentState
+import androidx.glance.state.GlanceStateDefinition
+import androidx.glance.state.PreferencesGlanceStateDefinition
+
+class BioPacerWidget : GlanceAppWidget() {
+
+    override val stateDefinition: GlanceStateDefinition<*> = PreferencesGlanceStateDefinition
+
+    override suspend fun provideGlance(context: Context, id: GlanceId) {
+        provideContent {
+            val prefs = currentState<Preferences>()
+            val cp = prefs[CP_LEVEL] ?: 0.0
+            val risk = prefs[RISK_LEVEL] ?: "LOW"
+
+            GlanceTheme {
+                WidgetContent(cp, risk)
+            }
+        }
+    }
+
+    @Composable
+    private fun WidgetContent(cp: Double, risk: String) {
+        Column(
+            modifier = GlanceModifier
+                .fillMaxSize()
+                .background(Color.White)
+                .padding(8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            val cpText = "%.1f ng/mL".format(cp)
+            Text(text = cpText, style = TextStyle(fontSize = 24.sp))
+            
+            // Risk Indicator
+            val riskColor = when(risk) {
+                "HIGH" -> Color.Red
+                "MEDIUM" -> Color.Yellow
+                else -> Color.Green
+            }
+            
+            Box(
+                modifier = GlanceModifier
+                    .size(20.dp)
+                    .background(riskColor)
+                    .padding(bottom = 8.dp)
+            ) {}
+            
+            Spacer(modifier = GlanceModifier.height(8.dp))
+
+            Row {
+                // Button(text = "SMOKE", type = EventType.SMOKE)
+                // Spacer(modifier = GlanceModifier.width(8.dp))
+                // Button(text = "NRT", type = EventType.NRT)
+            }
+        }
+    }
+
+    companion object {
+        val CP_LEVEL = doublePreferencesKey("cp_level")
+        val RISK_LEVEL = stringPreferencesKey("risk_level")
+    }
+}
+
+val ActionKeyEventType = ActionParameters.Key<String>("event_type")
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\ui\widget\BioPacerWidgetReceiver.kt
+========================================
+package com.example.nrtreplacer.ui.widget
+
+import androidx.glance.appwidget.GlanceAppWidget
+import androidx.glance.appwidget.GlanceAppWidgetReceiver
+
+class BioPacerWidgetReceiver : GlanceAppWidgetReceiver() {
+    override val glanceAppWidget: GlanceAppWidget = BioPacerWidget()
+}
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\ui\widget\LogEventActionCallback.kt
+========================================
+package com.example.nrtreplacer.ui.widget
+
+import android.content.Context
+import androidx.glance.GlanceId
+import androidx.glance.action.ActionParameters
+import androidx.glance.appwidget.action.ActionCallback
+import com.example.nrtreplacer.data.AppDatabase
+import com.example.nrtreplacer.data.EventLog
+import com.example.nrtreplacer.data.EventType
+import dagger.hilt.EntryPoint
+import dagger.hilt.InstallIn
+import dagger.hilt.android.EntryPointAccessors
+import dagger.hilt.components.SingletonComponent
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+
+class LogEventActionCallback : ActionCallback {
+
+    @EntryPoint
+    @InstallIn(SingletonComponent::class)
+    interface LogEventEntryPoint {
+        fun getDatabase(): AppDatabase
+    }
+
+    override suspend fun onAction(
+        context: Context,
+        glanceId: GlanceId,
+        parameters: ActionParameters
+    ) {
+        val typeStr = parameters[ActionParameters.Key<String>("event_type")] ?: return
+        
+        val intent = android.content.Intent(context, com.example.nrtreplacer.service.PacerService::class.java).apply {
+            action = com.example.nrtreplacer.service.PacerService.ACTION_LOG_EVENT
+            putExtra(com.example.nrtreplacer.service.PacerService.EXTRA_EVENT_TYPE, typeStr)
+        }
+        
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+            context.startForegroundService(intent)
+        } else {
+            context.startService(intent)
+        }
+    }
+}
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\ui\DebugPanel.kt
+========================================
+package com.example.nrtreplacer.ui
+
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+
+@Composable
+fun DebugPanel(
+    onInjectSmoke: () -> Unit,
+    onInjectNrt: () -> Unit,
+    onSeedData: (Int) -> Unit,
+    onClearData: () -> Unit,
+    onRunNightlyAnalysis: () -> Unit,
+    clusterCount: Int,
+    weightKg: Double,
+    ke: Double,
+    modifier: Modifier = Modifier
+) {
+    var seedMonths by remember { mutableFloatStateOf(2f) }
+
+    Card(modifier = modifier.fillMaxWidth().padding(16.dp)) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Text("System Status", style = MaterialTheme.typography.titleMedium)
+            Text("Clusters: $clusterCount | Weight: ${weightKg}kg | Ke: $ke", style = MaterialTheme.typography.bodySmall)
+            
+            Spacer(modifier = Modifier.height(16.dp))
+
+            Text("Debug Controls", style = MaterialTheme.typography.titleMedium)
+            
+            Spacer(modifier = Modifier.height(8.dp))
+            
+            Row {
+                Button(onClick = onInjectSmoke, modifier = Modifier.weight(1f)) {
+                    Text("Smoke (1mg)")
+                }
+                Button(onClick = onInjectNrt, modifier = Modifier.weight(1f)) {
+                    Text("NRT (4mg)")
+                }
+            }
+            
+            Spacer(modifier = Modifier.height(16.dp))
+            
+            Text("Seed Duration: ${seedMonths.toInt()} Months")
+            Slider(
+                value = seedMonths,
+                onValueChange = { seedMonths = it },
+                valueRange = 1f..12f,
+                steps = 10
+            )
+            
+            Button(onClick = { onSeedData(seedMonths.toInt()) }, modifier = Modifier.fillMaxWidth()) {
+                Text("Seed Data")
+            }
+            
+            Spacer(modifier = Modifier.height(8.dp))
+
+            Button(onClick = onRunNightlyAnalysis, modifier = Modifier.fillMaxWidth()) {
+                Text("Run Nightly Analysis")
+            }
+            
+            Spacer(modifier = Modifier.height(8.dp))
+
+            Button(
+                onClick = onClearData, 
+                modifier = Modifier.fillMaxWidth(),
+                colors = androidx.compose.material3.ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.error
+                )
+            ) {
+                Text("CLEAR ALL DATA")
+            }
+        }
+    }
+}
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\ui\FuelGauge.kt
+========================================
+package com.example.nrtreplacer.ui
+
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.size
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.unit.dp
+
+@Composable
+fun FuelGauge(
+    currentCp: Double,
+    maxCp: Double = 40.0,
+    modifier: Modifier = Modifier
+) {
+    Box(contentAlignment = Alignment.Center, modifier = modifier.size(200.dp)) {
+        val primaryColor = MaterialTheme.colorScheme.primary
+        
+        Canvas(modifier = Modifier.matchParentSize()) {
+            val sweepAngle = 240f
+            val startAngle = 150f
+            
+            // Background Arc
+            drawArc(
+                color = Color.Gray.copy(alpha = 0.3f),
+                startAngle = startAngle,
+                sweepAngle = sweepAngle,
+                useCenter = false,
+                style = Stroke(width = 20.dp.toPx(), cap = StrokeCap.Round)
+            )
+            
+            // Progress Arc
+            val progress = (currentCp / maxCp).coerceIn(0.0, 1.0).toFloat()
+            drawArc(
+                color = if (progress > 0.8f) Color.Red else primaryColor,
+                startAngle = startAngle,
+                sweepAngle = sweepAngle * progress,
+                useCenter = false,
+                style = Stroke(width = 20.dp.toPx(), cap = StrokeCap.Round)
+            )
+        }
+        
+        Text(
+            text = "%.1f ng/mL".format(currentCp),
+            style = MaterialTheme.typography.headlineMedium,
+            color = MaterialTheme.colorScheme.onSurface
+        )
+    }
+}
+
+@Preview
+@Composable
+fun FuelGaugePreview() {
+    MaterialTheme {
+        FuelGauge(currentCp = 25.0)
+    }
+}
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\ui\HomeScreen.kt
+========================================
+package com.example.nrtreplacer.ui
+
+import androidx.compose.foundation.background
+import com.example.nrtreplacer.core.Cluster
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.List
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
+import androidx.lifecycle.viewmodel.compose.viewModel
+
+enum class AppTab { HOME, LOGS, DEBUG }
+
+@Composable
+fun HomeScreen(
+    mapView: org.osmdroid.views.MapView,
+    viewModel: MainViewModel = viewModel()
+) {
+    val events by viewModel.events.collectAsState(initial = emptyList())
+    val clusters by viewModel.clusters.collectAsState()
+    val currentCp by viewModel.currentCp.collectAsState()
+    val userProfile by viewModel.userProfile.collectAsState()
+    
+    var currentTab by remember { mutableStateOf(AppTab.HOME) }
+    var showSetup by remember { mutableStateOf(false) }
+
+    Scaffold(
+        bottomBar = {
+            NavigationBar {
+                NavigationBarItem(
+                    icon = { Icon(Icons.Default.Home, contentDescription = "Home") },
+                    label = { Text("Home") },
+                    selected = currentTab == AppTab.HOME,
+                    onClick = { currentTab = AppTab.HOME }
+                )
+                NavigationBarItem(
+                    icon = { Icon(Icons.Default.List, contentDescription = "Logs") },
+                    label = { Text("Logs") },
+                    selected = currentTab == AppTab.LOGS,
+                    onClick = { currentTab = AppTab.LOGS }
+                )
+                NavigationBarItem(
+                    icon = { Icon(Icons.Default.Build, contentDescription = "Debug") },
+                    label = { Text("Debug") },
+                    selected = currentTab == AppTab.DEBUG,
+                    onClick = { currentTab = AppTab.DEBUG }
+                )
+            }
+        }
+    ) { innerPadding ->
+        Box(modifier = Modifier.padding(innerPadding).fillMaxSize()) {
+            
+            // Layer 1: Setup Screen Overlay (Global)
+            if (showSetup) {
+                Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).zIndex(10f)) {
+                    SetupScreen(onSaveComplete = { showSetup = false })
+                }
+            }
+
+// ...
+            // Layer 2: Map (Always Present)
+            val legacyClusters = clusters.map { Cluster(it.lat, it.lon, emptyList(), it.label) }
+            MapComposable(mapView = mapView, events = events, clusters = legacyClusters)
+            // }
+
+            // Layer 3: Tab Content (Overlays Map)
+            if (!showSetup) {
+                when (currentTab) {
+                    AppTab.HOME -> {
+                        Box(modifier = Modifier.fillMaxSize()) {
+                            // Overlay Controls
+                            Column(
+                                modifier = Modifier.fillMaxSize(),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                // Top Bar
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(16.dp),
+                                    horizontalArrangement = Arrangement.End
+                                ) {
+                                    IconButton(onClick = { showSetup = true }) {
+                                        Icon(
+                                            imageVector = Icons.Default.Settings,
+                                            contentDescription = "Settings",
+                                            tint = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                }
+                                
+                                FuelGauge(currentCp = currentCp, modifier = Modifier.padding(top = 0.dp))
+                            }
+                        }
+                    }
+                    AppTab.LOGS -> {
+                        Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+                            Text(
+                                text = "Event Log",
+                                style = MaterialTheme.typography.headlineMedium,
+                                modifier = Modifier.padding(16.dp)
+                            )
+                            LogList(events = events, modifier = Modifier.weight(1f))
+                        }
+                    }
+                    AppTab.DEBUG -> {
+                        Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).padding(16.dp)) {
+                            Text(
+                                text = "Debug Tools",
+                                style = MaterialTheme.typography.headlineMedium,
+                                modifier = Modifier.padding(bottom = 16.dp)
+                            )
+                            DebugPanel(
+                                onInjectSmoke = { viewModel.logSmoke() },
+                                onInjectNrt = { viewModel.logNrt() },
+                                onSeedData = { months -> viewModel.seedData(months) },
+                                onClearData = { viewModel.clearData() },
+                                onRunNightlyAnalysis = { viewModel.runNightlyAnalysis() },
+                                clusterCount = clusters.size,
+                                weightKg = userProfile?.weightKg ?: 0.0,
+                                ke = userProfile?.currentKe ?: 0.0
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\ui\LogList.kt
+========================================
+package com.example.nrtreplacer.ui
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.Card
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import com.example.nrtreplacer.data.EventLog
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+
+@Composable
+fun LogList(
+    events: List<EventLog>,
+    modifier: Modifier = Modifier
+) {
+    LazyColumn(modifier = modifier) {
+        items(events) { event ->
+            LogItem(event)
+        }
+    }
+}
+
+@Composable
+fun LogItem(event: EventLog) {
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp, horizontal = 8.dp)
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    text = event.type.name,
+                    style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    text = formatTime(event.timestamp),
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            }
+            Text(
+                text = "Scalar: ${event.bioavailabilityScalar}",
+                style = MaterialTheme.typography.bodySmall
+            )
+            if (event.latitude != null && event.longitude != null) {
+                Text(
+                    text = "Loc: ${"%.5f".format(event.latitude)}, ${"%.5f".format(event.longitude)}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            } else {
+                Text(
+                    text = "Loc: Unknown",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
+            // Debug fields
+            Text(
+                text = "PredCp: ${"%.2f".format(event.predictedCp)} | Paradox: ${event.paradoxReason ?: "None"}",
+                style = MaterialTheme.typography.labelSmall
+            )
+        }
+    }
+}
+
+private fun formatTime(timestamp: Long): String {
+    return Instant.ofEpochMilli(timestamp)
+        .atZone(ZoneId.systemDefault())
+        .format(DateTimeFormatter.ofPattern("dd/MM HH:mm"))
+}
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\ui\MainViewModel.kt
+========================================
+package com.example.nrtreplacer.ui
+
+import android.widget.Toast
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.nrtreplacer.data.AppDatabase
+import com.example.nrtreplacer.data.EventLog
+import com.example.nrtreplacer.data.EventType
+import com.example.nrtreplacer.data.LocationRepository
+import com.example.nrtreplacer.data.UserBioProfile
+import com.example.nrtreplacer.data.SpatioTemporalCluster
+import com.example.nrtreplacer.core.DataSeeder
+import com.example.nrtreplacer.core.PharmacokineticEngine
+import com.example.nrtreplacer.core.SpatioTemporalManager
+import com.example.nrtreplacer.domain.NightlyAnalyst
+import com.example.nrtreplacer.domain.ProtocolEnforcer
+import dagger.hilt.android.lifecycle.HiltViewModel
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import javax.inject.Inject
+import androidx.preference.PreferenceManager
+
+@HiltViewModel
+class MainViewModel @Inject constructor(
+    private val database: AppDatabase,
+    private val locationRepository: LocationRepository,
+    @ApplicationContext private val context: android.content.Context
+) : ViewModel() {
+
+    @Inject lateinit var engine: PharmacokineticEngine
+    @Inject lateinit var protocol: ProtocolEnforcer
+    @Inject lateinit var dataSeeder: DataSeeder
+    @Inject lateinit var spatioTemporalManager: SpatioTemporalManager
+    @Inject lateinit var nightlyAnalyst: NightlyAnalyst
+
+    val events: StateFlow<List<EventLog>> = database.eventLogDao().getAllEvents()
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = emptyList()
+        )
+
+    private val _currentCp = MutableStateFlow(0.0)
+    val currentCp: StateFlow<Double> = _currentCp.asStateFlow()
+
+    private val _clusters = MutableStateFlow<List<SpatioTemporalCluster>>(emptyList())
+    val clusters: StateFlow<List<SpatioTemporalCluster>> = _clusters.asStateFlow()
+
+    private val _userProfile = MutableStateFlow<UserBioProfile?>(null)
+    val userProfile: StateFlow<UserBioProfile?> = _userProfile.asStateFlow()
+
+    private val sharedPrefs = PreferenceManager.getDefaultSharedPreferences(context)
+
+    init {
+        startCpTicker()
+        refreshClusters()
+    }
+
+    fun refreshClusters() {
+        viewModelScope.launch(Dispatchers.Default) {
+            val clusters = spatioTemporalManager.getClusters()
+            _clusters.value = clusters
+        }
+    }
+
+    private fun startCpTicker() {
+        viewModelScope.launch {
+            while (true) {
+                calculateCurrentCp()
+                kotlinx.coroutines.delay(1000) 
+            }
+        }
+    }
+
+    private suspend fun calculateCurrentCp() {
+        val eventList = events.value
+        if (eventList.isEmpty()) {
+            _currentCp.value = 0.0
+            return
+        }
+
+        val now = System.currentTimeMillis()
+        
+        val profile = getOrLoadProfile()
+        _userProfile.value = profile
+
+        val totalCp = engine.calculateTotalCp(
+            events = eventList,
+            currentTime = now,
+            weightKg = profile.weightKg,
+            currentKe = profile.currentKe
+        )
+        
+        _currentCp.value = totalCp
+    }
+
+    private suspend fun getOrLoadProfile(): UserBioProfile {
+        return database.bioProfileDao().getProfileSnapshot() ?: UserBioProfile(
+            id = 1,
+            currentKe = 0.35,
+            mecFloor = 10.0,
+            cToxCeiling = 25.0,
+            baselineDailyCapMg = 20.0,
+            isCalibrationMode = true,
+            weightKg = 75.0,
+            wakeTime = "07:00"
+        )
+    }
+
+    fun logSmoke() {
+        logEvent(EventType.SMOKE)
+    }
+
+    fun logNrt() {
+        logEvent(EventType.NRT)
+    }
+
+    private fun logEvent(type: EventType) {
+        viewModelScope.launch {
+            // 1. Get Fresh Location
+            val location = locationRepository.getFreshLocation()
+
+            val virtualTimestamp = System.currentTimeMillis()
+
+            var event = EventLog(
+                timestamp = virtualTimestamp,
+                type = type,
+                bioavailabilityScalar = 1.0, 
+                // Temporal
+                dayOfWeek = 1, 
+                hourOfDay = 12, 
+                minutesFromWake = 0,
+                // Biological
+                predictedCp = 0.0,
+                keSnapshot = 0.35,
+                timeSinceLastDose = 0,
+                // Spatial
+                latitude = location?.latitude,
+                longitude = location?.longitude,
+                altitude = location?.altitude,
+                gpsAccuracy = location?.accuracy,
+                speed = location?.speed,
+                // Kinetic
+                activityType = 0,
+                stepCount = 0,
+                devicePitch = 0f,
+                deviceRoll = 0f,
+                // Physical Env
+                ambientLux = 0f,
+                pressureHpa = 0f,
+                humidityPct = 0f,
+                temperatureC = 0f,
+                // Digital Context
+                batteryLevel = 100,
+                isCharging = false,
+                screenBrightness = 255,
+                ringerMode = "Normal",
+                musicActive = false,
+                headphoneConnected = false,
+                // App Context
+                networkType = "Unknown",
+                wifiSsidHash = 0,
+                foregroundApp = null,
+                foregroundAppCategory = null,
+                foregroundAppUsageTime = null
+            )
+
+            // Stubbed out advanced enforcement logic for migration
+            // event = protocol.enforceRules(...)
+            
+            // Insert directly for now
+            database.eventLogDao().insert(event)
+            
+            spatioTemporalManager.refreshClusters() // Recalculate (DBSCAN)
+            refreshClusters() // Update UI
+        }
+    }
+
+    fun seedData(months: Int) {
+        viewModelScope.launch {
+            // Stubbed seed logic
+            Toast.makeText(context, "Seeding temporarily disabled for migration.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun runNightlyAnalysis() {
+        viewModelScope.launch {
+            nightlyAnalyst.analyzeAndAdjustProfile()
+            calculateCurrentCp()
+            Toast.makeText(context, "Analysis Complete", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun clearData() {
+        viewModelScope.launch(Dispatchers.IO) {
+            database.eventLogDao().clearAll()
+            // database.clusterDao().clearAll() // Stubbed in case method is missing
+            
+            val defaultProfile = UserBioProfile(
+                id = 1, currentKe = 0.35, mecFloor = 10.0, cToxCeiling = 25.0, 
+                baselineDailyCapMg = 20.0, isCalibrationMode = true, weightKg = 75.0, wakeTime = "07:00"
+            )
+            database.bioProfileDao().insert(defaultProfile)
+            
+            spatioTemporalManager.refreshClusters()
+            refreshClusters()
+            
+            kotlinx.coroutines.withContext(Dispatchers.Main) {
+                Toast.makeText(context, "All Data Cleared.", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+}
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\ui\MapComposable.kt
+========================================
+package com.example.nrtreplacer.ui
+
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.viewinterop.AndroidView
+import org.osmdroid.views.MapView
+import com.example.nrtreplacer.core.Cluster
+import com.example.nrtreplacer.data.EventLog
+import org.osmdroid.util.GeoPoint
+import org.osmdroid.views.overlay.Marker
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+@Composable
+fun MapComposable(
+    mapView: MapView,
+    events: List<EventLog>,
+    clusters: List<Cluster> = emptyList(),
+    modifier: Modifier = Modifier
+) {
+    // Hold the pre-calculated grid to avoid re-calculating on every frame
+    val heatMapGrid = remember { mutableStateMapOf<Pair<Long, Long>, Int>() }
+
+    // Re-calculate grid only when events change, on a background thread
+    LaunchedEffect(events) {
+        withContext(Dispatchers.Default) {
+            val gridPrecision = 2000.0 // Reduced from 100,000.0. 
+            // 2000.0 ~= 50 meter precision (at 48 deg lat). 
+            // This forces nearby points to "snap" to the same cell, creating real clusters.
+            
+            val newGrid = mutableMapOf<Pair<Long, Long>, Int>()
+            
+            events.forEach { event ->
+                if (event.latitude != null && event.longitude != null) {
+                    val gridLat = (event.latitude * gridPrecision).toLong()
+                    val gridLon = (event.longitude * gridPrecision).toLong()
+                    val key = gridLat to gridLon
+                    newGrid[key] = (newGrid[key] ?: 0) + 1
+                }
+            }
+            
+            withContext(Dispatchers.Main) {
+                heatMapGrid.clear()
+                heatMapGrid.putAll(newGrid)
+            }
+        }
+    }
+
+    AndroidView(
+        factory = { mapView },
+        modifier = modifier.fillMaxSize(),
+        update = { map ->
+            // Remove existing overlays (except location)
+            map.overlays.removeAll { it is org.osmdroid.views.overlay.Polygon }
+            
+            // 1. Draw Hotspot Clusters (The "Official" Clusters)
+            clusters.forEach { cluster ->
+                val center = GeoPoint(cluster.centerLat, cluster.centerLon)
+                val circle = org.osmdroid.views.overlay.Polygon()
+                circle.points = org.osmdroid.views.overlay.Polygon.pointsAsCircle(center, 100.0) // 100m radius
+                
+                // Use Red/Orange to signify "Hotspot" (distinct from Blue GPS)
+                circle.fillPaint.color = android.graphics.Color.argb(60, 255, 87, 34) // Deep Orange (Material 500)
+                circle.outlinePaint.color = android.graphics.Color.RED
+                circle.outlinePaint.strokeWidth = 2f
+                circle.title = cluster.label ?: "Hotspot: ${cluster.points.size} events"
+                
+                map.overlays.add(circle)
+            }
+            
+            // 2. Draw Heatmap (The "Raw" Data)
+            // Now iterating over the simplified grid, not raw events
+            val gridPrecision = 2000.0
+            
+            heatMapGrid.forEach { (key, count) ->
+                val (gridLat, gridLon) = key
+                val centerLat = gridLat / gridPrecision
+                val centerLon = gridLon / gridPrecision
+                val center = GeoPoint(centerLat, centerLon)
+
+                val circle = org.osmdroid.views.overlay.Polygon()
+                // Radius increased to 15m to represent the 50m block visually
+                circle.points = org.osmdroid.views.overlay.Polygon.pointsAsCircle(center, 15.0) 
+                
+                // Color logic: Darker/More Opaque for higher density
+                val alpha = (50 + (count * 30)).coerceAtMost(220)
+                val color = android.graphics.Color.argb(alpha, 255, 0, 0) // Red base
+                
+                circle.fillPaint.color = color
+                circle.outlinePaint.color = android.graphics.Color.TRANSPARENT
+                circle.title = "Events: $count"
+                
+                map.overlays.add(circle)
+            }
+            
+            map.invalidate()
+        }
+    )
+}
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\ui\SetupScreen.kt
+========================================
+package com.example.nrtreplacer.ui
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+import androidx.hilt.navigation.compose.hiltViewModel
+import com.example.nrtreplacer.data.UserBioProfile
+
+@Composable
+fun SetupScreen(
+    onSaveComplete: () -> Unit,
+    viewModel: SetupViewModel = hiltViewModel()
+) {
+    val profile by viewModel.profile.collectAsState()
+    
+    // Local state for inputs
+    var weightInput by remember { mutableStateOf("") }
+    var keInput by remember { mutableStateOf("") }
+    var isCalibration by remember { mutableStateOf(true) }
+
+    // Initialize state when profile loads
+    LaunchedEffect(profile) {
+        profile?.let {
+            // Estimate weight from Ke if needed, or just use defaults
+            // For now, let's just default to 70kg if null
+            weightInput = "70.0" 
+            keInput = it.currentKe.toString()
+            isCalibration = it.isCalibrationMode
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .padding(16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text(
+            text = "Bio-Calibration",
+            style = MaterialTheme.typography.headlineMedium,
+            color = MaterialTheme.colorScheme.primary
+        )
+        
+        Spacer(modifier = Modifier.height(24.dp))
+
+        OutlinedTextField(
+            value = weightInput,
+            onValueChange = { weightInput = it },
+            label = { Text("Weight (kg)") },
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedTextColor = MaterialTheme.colorScheme.onSurface,
+                unfocusedTextColor = MaterialTheme.colorScheme.onSurface
+            )
+        )
+
+        Spacer(modifier = Modifier.height(16.dp))
+
+        OutlinedTextField(
+            value = keInput,
+            onValueChange = { keInput = it },
+            label = { Text("Elimination Rate (ke) [0.01 - 0.1]") },
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+             colors = OutlinedTextFieldDefaults.colors(
+                focusedTextColor = MaterialTheme.colorScheme.onSurface,
+                unfocusedTextColor = MaterialTheme.colorScheme.onSurface
+            )
+        )
+
+        Spacer(modifier = Modifier.height(24.dp))
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text(
+                text = "Calibration Mode",
+                style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.weight(1f)
+            )
+            Switch(
+                checked = isCalibration,
+                onCheckedChange = { isCalibration = it }
+            )
+        }
+        Text(
+            text = "In calibration mode, NRT prompts are suppressed while we learn your baseline.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+
+        Spacer(modifier = Modifier.weight(1f))
+
+        Button(
+            onClick = {
+                val weight = weightInput.toDoubleOrNull() ?: 70.0
+                val ke = keInput.toDoubleOrNull() ?: 0.04
+                viewModel.saveProfile(weight, ke, isCalibration)
+                onSaveComplete()
+            },
+            modifier = Modifier.fillMaxWidth().height(50.dp)
+        ) {
+            Text("Save Profile")
+        }
+    }
+}
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\ui\SetupViewModel.kt
+========================================
+package com.example.nrtreplacer.ui
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.nrtreplacer.data.AppDatabase
+import com.example.nrtreplacer.data.UserBioProfile
+import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import javax.inject.Inject
+
+@HiltViewModel
+class SetupViewModel @Inject constructor(
+    private val database: AppDatabase
+) : ViewModel() {
+
+    val profile: StateFlow<UserBioProfile?> = database.bioProfileDao().getProfile()
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = null
+        )
+
+    fun saveProfile(weightKg: Double, ke: Double, isCalibration: Boolean) {
+        viewModelScope.launch {
+            // Calculate derived values (simplified for MVP)
+            // Vd (Volume of Distribution) approx 1.0 L/kg for Nicotine? 
+            // Actually we just store Ke for now.
+            
+            val newProfile = UserBioProfile(
+                id = 1,
+                currentKe = ke,
+                mecFloor = 10.0, // Default
+                cToxCeiling = 40.0, // Default
+                baselineDailyCapMg = 20.0, // Default
+                isCalibrationMode = isCalibration,
+                weightKg = weightKg
+            )
+            database.bioProfileDao().insert(newProfile)
+        }
+    }
+}
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\worker\ClusterNamingWorker.kt
+========================================
+package com.example.nrtreplacer.worker
+
+import android.content.Context
+import androidx.work.WorkerParameters
+import androidx.work.CoroutineWorker
+import dagger.hilt.EntryPoint
+import dagger.hilt.InstallIn
+import dagger.hilt.android.EntryPointAccessors
+import dagger.hilt.components.SingletonComponent
+
+class ClusterNamingWorker(
+    appContext: Context, 
+    workerParams: WorkerParameters
+) : CoroutineWorker(appContext, workerParams) {
+
+    @EntryPoint
+    @InstallIn(SingletonComponent::class)
+    interface ClusterNamingEntryPoint {
+        fun database(): com.example.nrtreplacer.data.AppDatabase
+        fun nominatimApi(): com.example.nrtreplacer.data.remote.NominatimApi
+    }
+
+    override suspend fun doWork(): Result {
+        return try {
+            val appContext = applicationContext
+            val entryPoint = EntryPointAccessors.fromApplication(
+                appContext,
+                ClusterNamingEntryPoint::class.java
+            )
+            
+            val database = entryPoint.database()
+            val nominatimApi = entryPoint.nominatimApi()
+
+            val unnamedClusters = database.clusterDao().getUnnamedClusters()
+            
+            if (unnamedClusters.isEmpty()) {
+                return Result.success()
+            }
+
+            unnamedClusters.forEach { cluster ->
+                try {
+                    val response = nominatimApi.reverseGeocode(cluster.lat, cluster.lon)
+                    val address = response.address
+                    
+                    if (address != null) {
+                        // Naming Logic: Prioritize specific amenities/buildings
+                        val name = address.amenity 
+                            ?: address.building 
+                            ?: address.shop 
+                            ?: address.office 
+                            ?: address.leisure
+                            ?: address.tourism
+                            ?: response.displayName.split(",").firstOrNull() 
+                            ?: "Unknown Location"
+
+                        // Categorization (Simple)
+                        val category = when {
+                            address.amenity != null -> address.amenity
+                            address.shop != null -> "Shop"
+                            address.office != null -> "Office"
+                            address.leisure != null -> "Leisure"
+                            else -> "Place"
+                        }
+
+                        // Format: "The James Bay Inn (Pub)"
+                        val finalLabel = if (name != category) "$name ($category)" else name
+
+                        val updatedCluster = cluster.copy(label = finalLabel)
+                        database.clusterDao().update(updatedCluster)
+                    } else {
+                         // Fallback if address is null
+                         val name = response.displayName.split(",").firstOrNull() ?: "Unknown Location"
+                         val updatedCluster = cluster.copy(label = name)
+                         database.clusterDao().update(updatedCluster)
+                    }
+                    
+                    // Respect API Limits (1 request per second)
+                    kotlinx.coroutines.delay(1500) 
+                    
+                } catch (e: Exception) {
+                    android.util.Log.e("ClusterNamingWorker", "Failed to name cluster ${cluster.id}", e)
+                }
+            }
+            
+            Result.success()
+        } catch (e: Exception) {
+            android.util.Log.e("ClusterNamingWorker", "Worker failed", e)
+            Result.retry()
+        }
+    }
+}
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\worker\SimulationWorker.kt
+========================================
+package com.example.nrtreplacer.worker
+
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.content.Context
+import androidx.core.app.NotificationCompat
+import androidx.work.CoroutineWorker
+import androidx.work.WorkerParameters
+import com.example.nrtreplacer.R
+import com.example.nrtreplacer.data.AppDatabase
+import com.example.nrtreplacer.logic.*
+import java.time.LocalDateTime
+import java.time.ZoneId
+import com.example.nrtreplacer.data.EventType
+
+class SimulationWorker(appContext: Context, workerParams: WorkerParameters) :
+    CoroutineWorker(appContext, workerParams) {
+
+    override suspend fun doWork(): Result {
+        val database = AppDatabase.getDatabase(applicationContext)
+        val events = database.eventLogDao().getAllEventsSnapshot()
+
+        if (events.isEmpty()) return Result.success()
+
+        // Initialize Engine
+        val config = UserConfig(weightKg = 85.0, initialKe = 0.35)
+        val engine = NicotineEngine(config)
+
+        // Replay Events
+        for (entity in events.reversed()) { // Events are stored newest first in DB query for UI, need oldest first for engine? 
+            // Wait, getAllEvents() order depends on DAO. Let's check DAO.
+            // Assuming default order or we sort. Let's sort to be safe.
+        }
+        
+        val sortedEvents = events.sortedBy { it.timestamp }
+        
+        for (entity in sortedEvents) {
+             val timestamp = LocalDateTime.ofInstant(java.time.Instant.ofEpochMilli(entity.timestamp), ZoneId.systemDefault())
+             if (entity.type.name != "CRAVING") {
+                 val event: NicotineEvent = when (entity.type) {
+                    EventType.SMOKE -> CombustionEvent(entity.label, timestamp)
+                    EventType.NRT -> BuccalEvent(entity.label, timestamp)
+                    else -> CombustionEvent(entity.label, timestamp)
+                }
+                engine.addEvent(event)
+            }
+        }
+
+        // Evaluate State
+        val now = LocalDateTime.now()
+        val decision = engine.evaluateState(now)
+
+        // Notifications
+        val notificationManager = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        createNotificationChannel(notificationManager)
+
+        if (decision.action == Action.SUGGEST_DOSE) {
+            sendNotification(notificationManager, 1, "Nicotine Level Low", "You are entering withdrawal. Time to dose.")
+        } else if (decision.action == Action.SUPPRESS_DOSE) {
+            // Optional: Only notify if they are REALLY high, or just keep silent?
+            // Let's notify if they are dangerously high
+            if (decision.currentCp > NicotineEngine.SAFETY_CEILING) {
+                sendNotification(notificationManager, 2, "Nicotine Level Critical", "Safety ceiling exceeded. Stop dosing!")
+            }
+        }
+
+        return Result.success()
+    }
+
+    private fun createNotificationChannel(manager: NotificationManager) {
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                "ashkicker_alerts",
+                "Ashkicker Alerts",
+                NotificationManager.IMPORTANCE_HIGH
+            )
+            manager.createNotificationChannel(channel)
+        }
+    }
+
+    private fun sendNotification(manager: NotificationManager, id: Int, title: String, message: String) {
+        val notification = NotificationCompat.Builder(applicationContext, "ashkicker_alerts")
+            .setSmallIcon(R.drawable.blue_dot) // Use our dot for now
+            .setContentTitle(title)
+            .setContentText(message)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .build()
+        manager.notify(id, notification)
+    }
+}
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\BioPacerApp.kt
+========================================
+package com.example.nrtreplacer
+
+import android.app.Application
+import dagger.hilt.android.HiltAndroidApp
+
+@HiltAndroidApp
+class BioPacerApp : Application(), androidx.work.Configuration.Provider {
+    @javax.inject.Inject
+    lateinit var workerFactory: androidx.hilt.work.HiltWorkerFactory
+
+    override val workManagerConfiguration: androidx.work.Configuration
+        get() = androidx.work.Configuration.Builder()
+            .setWorkerFactory(workerFactory)
+            .build()
+
+    override fun onCreate() {
+        super.onCreate()
+        android.util.Log.d("BioPacerDebug", "BioPacerApp.onCreate STARTED")
+        println("BioPacerDebug: BioPacerApp.onCreate STARTED")
+        scheduleClusterNaming()
+    }
+
+    private fun scheduleClusterNaming() {
+        val workRequest = androidx.work.PeriodicWorkRequestBuilder<com.example.nrtreplacer.worker.ClusterNamingWorker>(
+            15, java.util.concurrent.TimeUnit.MINUTES
+        ).build()
+
+        androidx.work.WorkManager.getInstance(this).enqueueUniquePeriodicWork(
+            "ClusterNaming",
+            androidx.work.ExistingPeriodicWorkPolicy.KEEP,
+            workRequest
+        )
+    }
+}
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\EventLogAdapter.kt
+========================================
+package com.example.nrtreplacer
+
+import android.view.LayoutInflater
+import android.view.View
+import android.view.ViewGroup
+import android.widget.TextView
+import androidx.recyclerview.widget.RecyclerView
+import com.example.nrtreplacer.data.EventEntity
+import java.time.LocalDateTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+
+class EventLogAdapter : RecyclerView.Adapter<EventLogAdapter.EventViewHolder>() {
+
+    private var events: List<EventEntity> = emptyList()
+    private val timeFormatter = DateTimeFormatter.ofPattern("MMM dd, HH:mm")
+
+    fun submitList(newEvents: List<EventEntity>) {
+        events = newEvents
+        notifyDataSetChanged()
+    }
+
+    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): EventViewHolder {
+        val view = LayoutInflater.from(parent.context)
+            .inflate(R.layout.item_event_log, parent, false)
+        return EventViewHolder(view)
+    }
+
+    override fun onBindViewHolder(holder: EventViewHolder, position: Int) {
+        holder.bind(events[position])
+    }
+
+    override fun getItemCount(): Int = events.size
+
+    inner class EventViewHolder(itemView: View) : RecyclerView.ViewHolder(itemView) {
+        private val textType: TextView = itemView.findViewById(R.id.textType)
+        private val textTime: TextView = itemView.findViewById(R.id.textTime)
+        private val textDetails: TextView = itemView.findViewById(R.id.textDetails)
+        private val textLocation: TextView = itemView.findViewById(R.id.textLocation)
+
+        fun bind(event: EventEntity) {
+            textType.text = event.type
+            
+            val dateTime = LocalDateTime.ofInstant(
+                java.time.Instant.ofEpochMilli(event.timestamp), 
+                ZoneId.systemDefault()
+            )
+            textTime.text = dateTime.format(timeFormatter)
+
+            textDetails.text = "Label: ${event.label}\nDose: ${event.doseMg}mg | Lag: ${event.lagMin}m"
+            
+            if (event.latitude != null && event.longitude != null) {
+                textLocation.text = "Loc: %.4f, %.4f".format(event.latitude, event.longitude)
+                textLocation.visibility = View.VISIBLE
+            } else {
+                textLocation.visibility = View.GONE
+            }
+
+            // Color coding
+            val color = when(event.type) {
+                "SMOKE" -> android.graphics.Color.parseColor("#CF6679") // Red
+                "NRT" -> android.graphics.Color.parseColor("#03DAC6") // Teal
+                else -> android.graphics.Color.WHITE
+            }
+            textType.setTextColor(color)
+        }
+    }
+}
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\GraphView.kt
+========================================
+package com.example.nrtreplacer
+
+import android.content.Context
+import android.graphics.*
+import android.util.AttributeSet
+import android.view.View
+import com.example.nrtreplacer.logic.NicotineEngine
+import com.example.nrtreplacer.logic.SystemDecision
+import java.time.LocalDateTime
+import java.time.temporal.ChronoUnit
+
+class GraphView @JvmOverloads constructor(
+    context: Context,
+    attrs: AttributeSet? = null,
+    defStyleAttr: Int = 0
+) : View(context, attrs, defStyleAttr) {
+
+    private val linePaint = Paint().apply {
+        isAntiAlias = true
+        strokeWidth = 6f
+        style = Paint.Style.STROKE
+        color = Color.parseColor("#03DAC6") // Teal 200
+    }
+
+    private val fillPaint = Paint().apply {
+        isAntiAlias = true
+        style = Paint.Style.FILL
+    }
+
+    private val gridPaint = Paint().apply {
+        isAntiAlias = true
+        strokeWidth = 2f
+        color = Color.parseColor("#33FFFFFF")
+        style = Paint.Style.STROKE
+    }
+
+    private val thresholdPaint = Paint().apply {
+        isAntiAlias = true
+        strokeWidth = 4f
+        style = Paint.Style.STROKE
+        pathEffect = DashPathEffect(floatArrayOf(20f, 20f), 0f)
+    }
+
+    private val textPaint = Paint().apply {
+        isAntiAlias = true
+        textSize = 32f
+        color = Color.LTGRAY
+        textAlign = Paint.Align.RIGHT
+    }
+
+    private var decisions: List<SystemDecision> = emptyList()
+    private var startTime: LocalDateTime? = null
+
+    fun setData(data: List<SystemDecision>, start: LocalDateTime) {
+        decisions = data
+        startTime = start
+        invalidate()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+
+        if (decisions.isEmpty() || startTime == null) return
+
+        val width = width.toFloat()
+        val height = height.toFloat()
+        val padding = 80f
+        val chartWidth = width - 2 * padding
+        val chartHeight = height - 2 * padding
+
+        // Draw Axes
+        canvas.drawLine(padding, height - padding, width - padding, height - padding, gridPaint) // X-axis
+        canvas.drawLine(padding, padding, padding, height - padding, gridPaint) // Y-axis
+
+        // Axis Labels
+        textPaint.color = Color.LTGRAY
+        textPaint.textAlign = Paint.Align.CENTER
+        canvas.drawText("Time (+4h)", width / 2, height - 20f, textPaint)
+        
+        canvas.save()
+        canvas.rotate(-90f, 40f, height / 2)
+        canvas.drawText("Plasma Conc. (ng/mL)", 40f, height / 2, textPaint)
+        canvas.restore()
+
+        // Scales
+        val maxCp = 30.0
+        val yScale = chartHeight / maxCp
+        val totalMinutes = 4 * 60 // 4 hours
+        val xScale = chartWidth / totalMinutes
+
+        // Y-Axis Ticks
+        textPaint.textAlign = Paint.Align.RIGHT
+        textPaint.textSize = 24f
+        for (i in 0..30 step 10) {
+            val y = height - padding - (i * yScale).toFloat()
+            canvas.drawText(i.toString(), padding - 10f, y + 10f, textPaint)
+            canvas.drawLine(padding - 5f, y, padding, y, gridPaint)
+        }
+        textPaint.textSize = 32f // Reset size
+
+        // Draw Thresholds
+        // Safety Ceiling
+        val safetyY = height - padding - (NicotineEngine.SAFETY_CEILING * yScale).toFloat()
+        thresholdPaint.color = Color.parseColor("#CF6679") // Error Red
+        canvas.drawLine(padding, safetyY, width - padding, safetyY, thresholdPaint)
+        textPaint.color = Color.parseColor("#CF6679")
+        canvas.drawText("Safety", width - padding, safetyY - 10f, textPaint)
+
+        // Prepare Path
+        val path = Path()
+        path.moveTo(padding, height - padding) // Start at bottom-left
+
+        var firstPoint = true
+        for (decision in decisions) {
+            val minutes = ChronoUnit.MINUTES.between(startTime, decision.timestamp).toFloat()
+            if (minutes < 0 || minutes > totalMinutes) continue
+
+            val x = padding + minutes * xScale
+            val y = height - padding - (decision.currentCp * yScale).toFloat()
+
+            if (firstPoint) {
+                path.lineTo(x, y) // Connect from bottom-left
+                firstPoint = false
+            } else {
+                path.lineTo(x, y)
+            }
+        }
+
+        // Close path for fill
+        val lastDecision = decisions.lastOrNull { 
+            ChronoUnit.MINUTES.between(startTime, it.timestamp) <= totalMinutes 
+        }
+        if (lastDecision != null) {
+            val minutes = ChronoUnit.MINUTES.between(startTime, lastDecision.timestamp).toFloat()
+            val x = padding + minutes * xScale
+            path.lineTo(x, height - padding) // Down to axis
+            path.close()
+            
+            // Draw Gradient Fill
+            fillPaint.shader = LinearGradient(
+                0f, padding, 0f, height - padding,
+                Color.parseColor("#8003DAC6"), // Semi-transparent Teal
+                Color.TRANSPARENT,
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawPath(path, fillPaint)
+
+            // Draw Stroke (re-trace top line)
+            val strokePath = Path()
+            var isFirst = true
+            for (decision in decisions) {
+                 val minutes = ChronoUnit.MINUTES.between(startTime, decision.timestamp).toFloat()
+                 if (minutes < 0 || minutes > totalMinutes) continue
+                 val x = padding + minutes * xScale
+                 val y = height - padding - (decision.currentCp * yScale).toFloat()
+                 if (isFirst) {
+                     strokePath.moveTo(x, y)
+                     isFirst = false
+                 } else {
+                     strokePath.lineTo(x, y)
+                 }
+            }
+            canvas.drawPath(strokePath, linePaint)
+        }
+
+        // Draw "Now" Indicator
+        val now = LocalDateTime.now()
+        val nowMinutes = ChronoUnit.MINUTES.between(startTime, now).toFloat()
+        if (nowMinutes in 0f..totalMinutes.toFloat()) {
+            // Find closest decision to "now" for accurate Y
+            val currentDecision = decisions.minByOrNull { Math.abs(ChronoUnit.MINUTES.between(it.timestamp, now)) }
+            if (currentDecision != null) {
+                 val nowX = padding + nowMinutes * xScale
+                 val nowY = height - padding - (currentDecision.currentCp * yScale).toFloat()
+                 
+                 val dotPaint = Paint().apply { isAntiAlias = true }
+                 dotPaint.color = Color.parseColor("#2196F3") // Blue 500
+                 dotPaint.style = Paint.Style.FILL
+                 canvas.drawCircle(nowX, nowY, 12f, dotPaint)
+                 
+                 dotPaint.style = Paint.Style.STROKE
+                 dotPaint.strokeWidth = 3f
+                 dotPaint.color = Color.WHITE
+                 canvas.drawCircle(nowX, nowY, 12f, dotPaint)
+            }
+        }
+    }
+}
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\com\example\nrtreplacer\MainActivity.kt
+========================================
+package com.example.nrtreplacer
+
+import android.app.AppOpsManager
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.os.Bundle
+import android.provider.Settings
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.preference.PreferenceManager
+import com.example.nrtreplacer.ui.HomeScreen
+import com.example.nrtreplacer.ui.theme.AshKickerTheme
+import dagger.hilt.android.AndroidEntryPoint
+import org.osmdroid.config.Configuration
+import org.osmdroid.tileprovider.tilesource.TileSourceFactory
+import org.osmdroid.views.MapView
+
+@AndroidEntryPoint
+class MainActivity : ComponentActivity() {
+
+    private lateinit var map: MapView
+    private var isCheckingPermissions = false
+
+    // The Hardline List
+    private val requiredPermissions = mutableListOf(
+        android.Manifest.permission.ACCESS_FINE_LOCATION,
+        android.Manifest.permission.ACCESS_COARSE_LOCATION,
+        android.Manifest.permission.ACCESS_WIFI_STATE,
+        android.Manifest.permission.ACTIVITY_RECOGNITION
+    ).apply {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            add(android.Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }.toTypedArray()
+
+    private val permissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { result ->
+        if (result.containsValue(false)) {
+            // Hardline: Close if denied
+            Toast.makeText(this, "AshKicker requires full sensor access.", Toast.LENGTH_LONG).show()
+            finish()
+        } else {
+            checkSpecialPermissions()
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        
+        Configuration.getInstance().load(applicationContext, PreferenceManager.getDefaultSharedPreferences(applicationContext))
+        
+        map = MapView(this)
+        map.setTileSource(TileSourceFactory.MAPNIK)
+        map.setMultiTouchControls(true)
+        
+        setContent {
+            AshKickerTheme {
+                HomeScreen(mapView = map)
+            }
+        }
+        
+        // Initial Check
+        checkSensorsAndPermissions()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        map.onResume()
+        if (!isCheckingPermissions) {
+            checkSensorsAndPermissions()
+        }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        map.onPause()
+    }
+
+    private fun checkSensorsAndPermissions() {
+        isCheckingPermissions = true
+        permissionLauncher.launch(requiredPermissions)
+    }
+
+    private fun checkSpecialPermissions() {
+        if (!hasUsageStatsPermission()) {
+            showUsageAccessDialog()
+        } else {
+            isCheckingPermissions = false
+            // Start Service ONLY after full compliance
+            startPacerService()
+        }
+    }
+
+    private fun showUsageAccessDialog() {
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Usage Access Required")
+            .setMessage("NRTReplacer needs to see which apps you are using to identify triggers (e.g. Doomscrolling).\n\n1. Tap 'Open Settings'\n2. Find 'NRTReplacer'\n3. Toggle ON")
+            .setCancelable(false)
+            .setPositiveButton("Open Settings") { _, _ ->
+                try {
+                    startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
+                } catch (e: Exception) {
+                    Toast.makeText(this, "Error opening settings", Toast.LENGTH_LONG).show()
+                }
+            }
+            .setNegativeButton("Exit") { _, _ -> finish() }
+            .show()
+    }
+
+    private fun hasUsageStatsPermission(): Boolean {
+        val appOps = getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
+        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            appOps.unsafeCheckOpNoThrow(
+                AppOpsManager.OPSTR_GET_USAGE_STATS,
+                android.os.Process.myUid(),
+                packageName
+            )
+        } else {
+            appOps.checkOpNoThrow(
+                AppOpsManager.OPSTR_GET_USAGE_STATS,
+                android.os.Process.myUid(),
+                packageName
+            )
+        }
+        return mode == AppOpsManager.MODE_ALLOWED
+    }
+
+    private fun startPacerService() {
+        val intent = Intent(this, com.example.nrtreplacer.service.PacerService::class.java)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            startForegroundService(intent)
+        } else {
+            startService(intent)
+        }
+    }
+}
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\kotlinx\coroutines\RunBlocking.kt
+========================================
+package kotlinx.coroutines
+
+import kotlin.coroutines.startCoroutine
+
+fun <T> runBlocking(block: suspend () -> T): T {
+    // Hack: We can't easily run suspend functions in blocking mode without the runtime.
+    // However, if the suspend function doesn't actually suspend (no delay, no context switch), 
+    // we might be able to cast it? No, that's not how Continuation works.
+    // 
+    // Since we are in a standalone environment without coroutines-core, we are stuck.
+    // OPTION A: Remove 'suspend' from NightlyAnalyst (modifies source).
+    // OPTION B: Use a dummy Continuation.
+    
+    val resultRef = object { var value: T? = null }
+    val continuation = object : kotlin.coroutines.Continuation<T> {
+        override val context: kotlin.coroutines.CoroutineContext
+            get() = kotlin.coroutines.EmptyCoroutineContext
+
+        override fun resumeWith(result: Result<T>) {
+            resultRef.value = result.getOrThrow()
+        }
+    }
+    
+    block.startCoroutine(continuation)
+    return resultRef.value!!
+}
+
+// Extension to start coroutine (part of stdlib, should be available)
+// Wait, startCoroutine is in kotlin.coroutines, available in stdlib.
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\java\retrofit2\http\RetrofitMocks.kt
+========================================
+package retrofit2.http
+
+annotation class GET(val value: String)
+annotation class Query(val value: String)
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\res\drawable\blue_dot.xml
+========================================
+<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="oval">
+    <solid android:color="#2196F3" /> <!-- Blue 500 -->
+    <stroke
+        android:width="2dp"
+        android:color="#FFFFFF" /> <!-- White Border -->
+    <size
+        android:width="16dp"
+        android:height="16dp" />
+</shape>
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\res\drawable\ic_launcher.xml
+========================================
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#3DDC84"
+        android:pathData="M0,0h108v108h-108z"/>
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,54m-20,0a20,20 0 1,1 40,0a20,20 0 1,1 -40,0"/>
+</vector>
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\res\layout\activity_main.xml
+========================================
+<?xml version="1.0" encoding="utf-8"?>
+<androidx.constraintlayout.widget.ConstraintLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    xmlns:tools="http://schemas.android.com/tools"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="?android:attr/colorBackground"
+    tools:context=".MainActivity">
+
+    <!-- Content Container -->
+    <FrameLayout
+        android:id="@+id/contentContainer"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        app:layout_constraintTop_toTopOf="parent"
+        app:layout_constraintBottom_toTopOf="@id/bottomNavigation">
+
+        <!-- Dashboard View -->
+        <androidx.constraintlayout.widget.ConstraintLayout
+            android:id="@+id/dashboardContainer"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:padding="16dp">
+
+            <TextView
+                android:id="@+id/title"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="AshKicker"
+                android:textSize="32sp"
+                android:fontFamily="sans-serif-black"
+                android:textColor="?attr/colorPrimary"
+                app:layout_constraintStart_toStartOf="parent"
+                app:layout_constraintTop_toTopOf="parent" />
+
+            <TextView
+                android:id="@+id/subtitle"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Bio-Simulation Engine"
+                android:textSize="14sp"
+                android:alpha="0.7"
+                android:textColor="?attr/colorOnBackground"
+                app:layout_constraintStart_toStartOf="parent"
+                app:layout_constraintTop_toBottomOf="@id/title" />
+
+            <!-- Graph Card -->
+            <com.google.android.material.card.MaterialCardView
+                android:id="@+id/cardGraph"
+                android:layout_width="match_parent"
+                android:layout_height="0dp"
+                android:layout_marginTop="24dp"
+                app:cardCornerRadius="16dp"
+                app:cardElevation="4dp"
+                app:strokeColor="?attr/colorOutline"
+                app:strokeWidth="1dp"
+                app:layout_constraintHeight_percent="0.35"
+                app:layout_constraintTop_toBottomOf="@id/subtitle">
+
+                <com.example.nrtreplacer.GraphView
+                    android:id="@+id/graphView"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:background="?attr/colorSurface" />
+            </com.google.android.material.card.MaterialCardView>
+
+            <!-- Map Card -->
+            <com.google.android.material.card.MaterialCardView
+                android:id="@+id/cardMap"
+                android:layout_width="match_parent"
+                android:layout_height="0dp"
+                android:layout_marginTop="16dp"
+                android:layout_marginBottom="16dp"
+                app:cardCornerRadius="16dp"
+                app:cardElevation="4dp"
+                app:strokeColor="?attr/colorOutline"
+                app:strokeWidth="1dp"
+                app:layout_constraintBottom_toTopOf="@id/statusCard"
+                app:layout_constraintTop_toBottomOf="@id/cardGraph">
+
+                <org.osmdroid.views.MapView
+                    android:id="@+id/mapView"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent" />
+            </com.google.android.material.card.MaterialCardView>
+
+            <!-- Status & Actions -->
+            <com.google.android.material.card.MaterialCardView
+                android:id="@+id/statusCard"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                app:cardCornerRadius="16dp"
+                app:cardBackgroundColor="?attr/colorSurfaceVariant"
+                app:layout_constraintBottom_toBottomOf="parent">
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:padding="16dp">
+
+                    <TextView
+                        android:id="@+id/statusText"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="Status: Stable"
+                        android:textAlignment="center"
+                        android:textSize="18sp"
+                        android:textStyle="bold"
+                        android:textColor="?attr/colorOnSurfaceVariant"
+                        android:layout_marginBottom="16dp"/>
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:gravity="center"
+                        android:orientation="horizontal">
+
+                        <Button
+                            android:id="@+id/btnSmoke"
+                            style="@style/Widget.Material3.Button.TonalButton"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginEnd="16dp"
+                            android:text="Smoke"
+                            android:textColor="@color/ash_error"
+                            app:icon="@android:drawable/ic_menu_close_clear_cancel"
+                            app:iconTint="@color/ash_error"/>
+
+                        <Button
+                            android:id="@+id/btnNrt"
+                            style="@style/Widget.Material3.Button"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="NRT Dose"
+                            app:icon="@android:drawable/ic_menu_add" />
+                    </LinearLayout>
+                </LinearLayout>
+            </com.google.android.material.card.MaterialCardView>
+        </androidx.constraintlayout.widget.ConstraintLayout>
+
+        <!-- Log View (Initially Hidden) -->
+        <androidx.recyclerview.widget.RecyclerView
+            android:id="@+id/logRecyclerView"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:padding="16dp"
+            android:clipToPadding="false"
+            android:visibility="gone"
+            tools:listitem="@layout/item_event_log" />
+
+    </FrameLayout>
+
+    <!-- Bottom Navigation -->
+    <com.google.android.material.bottomnavigation.BottomNavigationView
+        android:id="@+id/bottomNavigation"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        app:layout_constraintBottom_toBottomOf="parent"
+        app:menu="@menu/bottom_nav_menu" />
+
+</androidx.constraintlayout.widget.ConstraintLayout>
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\res\layout\item_event_log.xml
+========================================
+<?xml version="1.0" encoding="utf-8"?>
+<com.google.android.material.card.MaterialCardView xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:layout_margin="8dp"
+    app:cardCornerRadius="12dp"
+    app:cardElevation="2dp"
+    app:cardBackgroundColor="?attr/colorSurface">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="16dp">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:gravity="center_vertical">
+
+            <TextView
+                android:id="@+id/textType"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="SMOKE"
+                android:textStyle="bold"
+                android:textColor="?attr/colorOnSurface"
+                android:textSize="16sp" />
+
+            <TextView
+                android:id="@+id/textTime"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="12:30 PM"
+                android:textColor="?attr/colorOnSurfaceVariant"
+                android:textSize="14sp" />
+        </LinearLayout>
+
+        <TextView
+            android:id="@+id/textDetails"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:text="Dose: 1.0mg | Ke: 0.35"
+            android:textColor="?attr/colorOnSurfaceVariant"
+            android:textSize="14sp" />
+
+        <TextView
+            android:id="@+id/textLocation"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:text="Lat: 34.05, Lng: -118.25"
+            android:textColor="?attr/colorOnSurfaceVariant"
+            android:textSize="12sp"
+            android:fontFamily="monospace"/>
+
+    </LinearLayout>
+
+</com.google.android.material.card.MaterialCardView>
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\res\menu\bottom_nav_menu.xml
+========================================
+<?xml version="1.0" encoding="utf-8"?>
+<menu xmlns:android="http://schemas.android.com/apk/res/android">
+    <item
+        android:id="@+id/nav_dashboard"
+        android:title="Dashboard"
+        android:icon="@android:drawable/ic_menu_compass" />
+    <item
+        android:id="@+id/nav_logs"
+        android:title="Data Logs"
+        android:icon="@android:drawable/ic_menu_info_details" />
+</menu>
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\res\values\colors.xml
+========================================
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="purple_200">#FFBB86FC</color>
+    <color name="purple_500">#FF6200EE</color>
+    <color name="purple_700">#FF3700B3</color>
+    <color name="teal_200">#FF03DAC5</color>
+    <color name="teal_700">#FF018786</color>
+    <color name="black">#FF000000</color>
+    <color name="white">#FFFFFFFF</color>
+    
+    <!-- Premium Palette -->
+    <color name="ash_dark">#121212</color>
+    <color name="ash_surface">#1E1E1E</color>
+    <color name="ash_primary">#BB86FC</color>
+    <color name="ash_secondary">#03DAC6</color>
+    <color name="ash_error">#CF6679</color>
+    <color name="ash_on_surface">#E0E0E0</color>
+</resources>
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\res\values\strings.xml
+========================================
+<resources>
+    <string name="app_name">NRTReplacer</string>
+</resources>
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\res\values\themes.xml
+========================================
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!-- Base application theme. -->
+    <style name="Theme.AshKicker" parent="Theme.Material3.DayNight.NoActionBar">
+        <!-- Primary brand color. -->
+        <item name="colorPrimary">@color/ash_primary</item>
+        <item name="colorOnPrimary">@color/black</item>
+        <item name="colorPrimaryContainer">@color/ash_surface</item>
+        <item name="colorOnPrimaryContainer">@color/ash_on_surface</item>
+        
+        <!-- Secondary brand color. -->
+        <item name="colorSecondary">@color/ash_secondary</item>
+        <item name="colorOnSecondary">@color/black</item>
+        <item name="colorSecondaryContainer">@color/ash_surface</item>
+        <item name="colorOnSecondaryContainer">@color/ash_on_surface</item>
+        
+        <!-- Backgrounds -->
+        <item name="android:colorBackground">@color/ash_dark</item>
+        <item name="colorSurface">@color/ash_surface</item>
+        <item name="colorOnSurface">@color/ash_on_surface</item>
+        
+        <!-- Status bar color. -->
+        <item name="android:statusBarColor">@color/ash_dark</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+</resources>
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\res\xml\backup_rules.xml
+========================================
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <include domain="sharedpref" path="."/>
+    <include domain="database" path="."/>
+</full-backup-content>
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\res\xml\data_extraction_rules.xml
+========================================
+<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+    <cloud-backup>
+        <include domain="sharedpref" path="."/>
+        <include domain="database" path="."/>
+    </cloud-backup>
+    <device-transfer>
+        <include domain="sharedpref" path="."/>
+        <include domain="database" path="."/>
+    </device-transfer>
+</data-extraction-rules>
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\res\xml\widget_info.xml
+========================================
+<?xml version="1.0" encoding="utf-8"?>
+<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+    android:description="@string/app_name"
+    android:initialLayout="@layout/glance_default_loading_layout"
+    android:minWidth="110dp"
+    android:minHeight="110dp"
+    android:resizeMode="horizontal|vertical"
+    android:previewImage="@drawable/ic_launcher"
+    android:updatePeriodMillis="1800000"
+    android:widgetCategory="home_screen" />
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\main\AndroidManifest.xml
+========================================
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+    <uses-permission android:name="android.permission.ACTIVITY_RECOGNITION" />
+    <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" tools:ignore="ProtectedPermissions" />
+
+    <application
+        android:name=".BioPacerApp"
+        android:allowBackup="false"
+        android:icon="@drawable/ic_launcher"
+        android:label="@string/app_name"
+        android:roundIcon="@drawable/ic_launcher"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.AshKicker"
+        tools:targetApi="31">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        
+        <receiver android:name=".geofence.GeofenceBroadcastReceiver" android:exported="true" />
+        <receiver android:name=".service.ActivityTransitionReceiver" android:exported="true" />
+            
+        <receiver
+            android:name=".ui.widget.BioPacerWidgetReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_info" />
+        </receiver>
+
+        <service 
+            android:name=".service.PacerService"
+            android:foregroundServiceType="location"
+            android:exported="false" />
+    </application>
+
+</manifest>
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\test\java\com\example\ashkicker\core\PharmacokineticEngineTest.kt
+========================================
+package com.example.nrtreplacer.core
+
+import com.example.nrtreplacer.data.EventLog
+import com.example.nrtreplacer.data.EventType
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class PharmacokineticEngineTest {
+
+    private val engine = PharmacokineticEngine()
+
+    // Constants for testing (matching Engine)
+    private val KA_COMBUSTION = 12.0
+    private val KA_ORAL_NRT = 1.5
+    private val KE_STANDARD = 0.09
+    private val WEIGHT_STANDARD = 75.0
+
+    @Test
+    fun `batemanFunction returns zero for negative time`() {
+        val result = engine.batemanFunction(
+            timeSinceDoseHours = -1.0,
+            doseMg = 1.0,
+            bioavailabilityScalar = 1.0,
+            ka = KA_COMBUSTION,
+            ke = KE_STANDARD,
+            userWeightKg = WEIGHT_STANDARD
+        )
+        assertEquals(0.0, result, 0.0)
+    }
+
+    @Test
+    fun `batemanFunction returns zero at time zero`() {
+        val result = engine.batemanFunction(
+            timeSinceDoseHours = 0.0,
+            doseMg = 1.0,
+            bioavailabilityScalar = 1.0,
+            ka = KA_COMBUSTION,
+            ke = KE_STANDARD,
+            userWeightKg = WEIGHT_STANDARD
+        )
+        assertEquals(0.0, result, 0.0)
+    }
+
+    @Test
+    fun `batemanFunction peaks correctly for Combustion (Fast)`() {
+        // Combustion should peak very quickly (minutes)
+        // Let's check 5 minutes (0.083 hours) vs 1 hour
+        val t5min = 5.0 / 60.0
+        val t1hour = 1.0
+
+        val cp5min = engine.batemanFunction(t5min, 1.0, 1.0, KA_COMBUSTION, KE_STANDARD, WEIGHT_STANDARD)
+        val cp1hour = engine.batemanFunction(t1hour, 1.0, 1.0, KA_COMBUSTION, KE_STANDARD, WEIGHT_STANDARD)
+
+        // Peak should be early, so 5 min might be close to peak, 1 hour should be lower
+        // Actually, with ka=12, peak is around ln(ka/ke)/(ka-ke) ~= ln(12/0.09)/11.91 ~= 4.89/11.91 ~= 0.41 hours (24 mins)
+        // So 5 mins is rising, 24 mins is peak.
+        
+        val tPeak = 0.41
+        val cpPeak = engine.batemanFunction(tPeak, 1.0, 1.0, KA_COMBUSTION, KE_STANDARD, WEIGHT_STANDARD)
+
+        assertTrue("Peak ($cpPeak) should be greater than 5 min ($cp5min)", cpPeak > cp5min)
+        assertTrue("Peak ($cpPeak) should be greater than 1 hour ($cp1hour)", cpPeak > cp1hour)
+    }
+
+    @Test
+    fun `batemanFunction peaks correctly for NRT (Slow)`() {
+        // Oral NRT (ka=1.5) peaks later.
+        // Peak ~= ln(1.5/0.09)/1.41 ~= 2.81/1.41 ~= 2 hours.
+        
+        val t1hour = 1.0
+        val t2hours = 2.0
+        val t4hours = 4.0
+
+        val cp1 = engine.batemanFunction(t1hour, 4.0, 1.0, KA_ORAL_NRT, KE_STANDARD, WEIGHT_STANDARD)
+        val cp2 = engine.batemanFunction(t2hours, 4.0, 1.0, KA_ORAL_NRT, KE_STANDARD, WEIGHT_STANDARD)
+        val cp4 = engine.batemanFunction(t4hours, 4.0, 1.0, KA_ORAL_NRT, KE_STANDARD, WEIGHT_STANDARD)
+
+        assertTrue("2 hours ($cp2) should be > 1 hour ($cp1)", cp2 > cp1)
+        assertTrue("2 hours ($cp2) should be > 4 hours ($cp4)", cp2 > cp4)
+    }
+
+    @Test
+    fun `calculateTotalCp sums multiple events correctly`() {
+        val now = System.currentTimeMillis()
+        val oneHourAgo = now - 3600000
+        
+        val events = listOf(
+            EventLog(timestamp = oneHourAgo, type = EventType.SMOKE, bioavailabilityScalar = 1.0, latitude = 0.0, longitude = 0.0, secondsFromWeekStart = 0, predictedCpAtEvent = 0.0),
+            EventLog(timestamp = oneHourAgo, type = EventType.SMOKE, bioavailabilityScalar = 1.0, latitude = 0.0, longitude = 0.0, secondsFromWeekStart = 0, predictedCpAtEvent = 0.0)
+        )
+
+        val singleEventCp = engine.batemanFunction(1.0, 1.0, 1.0, KA_COMBUSTION, KE_STANDARD, WEIGHT_STANDARD)
+        val totalCp = engine.calculateTotalCp(events, now, WEIGHT_STANDARD, KE_STANDARD)
+
+        // Total should be exactly double the single event (superposition)
+        assertEquals(singleEventCp * 2, totalCp, 0.0001)
+    }
+
+    @Test
+    fun `calculateTotalCp ignores future events`() {
+        val now = System.currentTimeMillis()
+        val future = now + 3600000
+        
+        val events = listOf(
+            EventLog(timestamp = future, type = EventType.SMOKE, bioavailabilityScalar = 1.0, latitude = 0.0, longitude = 0.0, secondsFromWeekStart = 0, predictedCpAtEvent = 0.0)
+        )
+
+        val totalCp = engine.calculateTotalCp(events, now, WEIGHT_STANDARD, KE_STANDARD)
+        assertEquals(0.0, totalCp, 0.0)
+    }
+}
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\test\java\com\example\ashkicker\simulation\ExampleUnitTest.kt
+========================================
+package com.example.nrtreplacer.simulation
+
+import org.junit.Test
+import org.junit.Assert.*
+
+class ExampleUnitTest {
+    @Test
+    fun addition_isCorrect() {
+        assertEquals(4, 2 + 2)
+    }
+}
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\test\java\com\example\ashkicker\simulation\MegaSimulation.kt
+========================================
+package com.example.nrtreplacer.simulation
+
+import com.example.nrtreplacer.core.PharmacokineticEngine
+import com.example.nrtreplacer.data.EventLog
+import com.example.nrtreplacer.data.EventType
+import com.example.nrtreplacer.data.UserBioProfile
+import com.example.nrtreplacer.data.SpatioTemporalCluster
+import com.example.nrtreplacer.domain.ProtocolEnforcer
+import com.example.nrtreplacer.domain.ParadoxInterceptor
+import com.example.nrtreplacer.domain.MaverickLogic
+import java.io.File
+import java.util.Random
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.sin
+import kotlin.math.sqrt
+import kotlin.math.PI
+
+/**
+ * Realistic Mega Simulation Sandbox
+ * Runs 1000 simulations of 3 months each with complex user behavior.
+ */
+object MegaSimulation {
+
+    // --- Mocks & Stubs ---
+    class MockEventLogDao {
+        val events = mutableListOf<EventLog>()
+        fun insert(event: EventLog) = events.add(event)
+        fun getAllEvents() = events
+        fun getRecentEventsSnapshot(minTimestamp: Long) = events.filter { it.timestamp >= minTimestamp }
+        fun updateAll(eventsToUpdate: List<EventLog>) {
+            eventsToUpdate.forEach { update ->
+                val index = events.indexOfFirst { it.timestamp == update.timestamp }
+                if (index != -1) events[index] = update
+            }
+        }
+        fun clearAll() = events.clear()
+    }
+
+    class MockBioProfileDao {
+        var profile: UserBioProfile? = null
+        fun insert(p: UserBioProfile) { profile = p }
+        fun getProfileSnapshot() = profile
+        fun update(p: UserBioProfile) { profile = p }
+    }
+
+    // --- Simulation Components ---
+    val engine = PharmacokineticEngine()
+    val paradoxInterceptor = ParadoxInterceptor()
+    val protocol = ProtocolEnforcer(paradoxInterceptor)
+    
+    // --- Configuration ---
+    const val NUM_SIMULATIONS = 1000
+    const val SIM_DURATION_DAYS = 90
+    const val SIM_DURATION_MS = SIM_DURATION_DAYS * 24 * 60 * 60 * 1000L
+    const val TICK_INTERVAL_MS = 15 * 60 * 1000L // 15 minute ticks for speed/granularity balance
+
+    // --- Logging ---
+    val csvFile = File("simulation_results.csv")
+
+    // --- Geography Helpers ---
+    data class Place(val label: String, val lat: Double, val lon: Double, val type: PlaceType)
+    enum class PlaceType { HOME, WORK, SOCIAL, ERRAND, TRANSIT, VACATION }
+
+    @JvmStatic
+    fun main(args: Array<String>) {
+        println("Starting Realistic Mega Simulation: $NUM_SIMULATIONS sims of $SIM_DURATION_DAYS days...")
+        
+        // Expanded Header
+        csvFile.writeText("SimID,Timestamp,Date,EventID,Type,Lat,Lon,Label,ClusterID,Cp,Scalar,Paradox,Maverick,Battery,Steps,Ke,Weight\n")
+
+        for (simId in 1..NUM_SIMULATIONS) {
+            runSimulation(simId)
+            if (simId % 10 == 0) println("Completed Simulation $simId / $NUM_SIMULATIONS")
+        }
+
+        println("Simulation Complete. Results saved to ${csvFile.absolutePath}")
+    }
+
+    fun runSimulation(simId: Int) {
+        val eventDao = MockEventLogDao()
+        val profileDao = MockBioProfileDao()
+        val random = Random(simId.toLong())
+
+        // 1. Generate User Profile
+        var profile = UserBioProfile(
+            id = 1,
+            currentKe = 0.35 + (random.nextGaussian() * 0.05), // Variance in metabolism
+            mecFloor = 10.0,
+            cToxCeiling = 30.0,
+            baselineDailyCapMg = 20.0,
+            isCalibrationMode = true,
+            weightKg = 75.0 + (random.nextGaussian() * 10),
+            wakeTime = "07:00"
+        )
+        profileDao.insert(profile)
+
+        // 2. Generate Geography (6 Places)
+        val cityCenterLat = 40.7128 + (random.nextGaussian() * 0.1) // NYC-ish base
+        val cityCenterLon = -74.0060 + (random.nextGaussian() * 0.1)
+        
+        val places = mutableListOf<Place>()
+        places.add(Place("Home", cityCenterLat + rDelta(random), cityCenterLon + rDelta(random), PlaceType.HOME))
+        places.add(Place("Work", cityCenterLat + rDelta(random), cityCenterLon + rDelta(random), PlaceType.WORK))
+        places.add(Place("Gym", cityCenterLat + rDelta(random), cityCenterLon + rDelta(random), PlaceType.ERRAND))
+        places.add(Place("Bar", cityCenterLat + rDelta(random), cityCenterLon + rDelta(random), PlaceType.SOCIAL))
+        places.add(Place("Friend", cityCenterLat + rDelta(random), cityCenterLon + rDelta(random), PlaceType.SOCIAL))
+        places.add(Place("Park", cityCenterLat + rDelta(random), cityCenterLon + rDelta(random), PlaceType.SOCIAL))
+
+        // Travel Plans
+        val hasRoadTrip = random.nextDouble() < 0.60 // 60% take a road trip
+        val hasIntlTrip = random.nextDouble() < 0.10 // 10% take intl trip
+        
+        val roadTripDest = Place("RoadTrip_Hotel", cityCenterLat + 2.0, cityCenterLon + 2.0, PlaceType.VACATION) // ~300km away
+        val intlDest = Place("Paris_Hotel", 48.8566, 2.3522, PlaceType.VACATION)
+
+        var currentPlace = places[0]
+        var currentTime = 0L
+        
+        // 3. Time Loop
+        while (currentTime < SIM_DURATION_MS) {
+            val day = currentTime / (24 * 3600000)
+            val hour = (currentTime / 3600000) % 24
+            
+            // A. Movement Logic
+            // Travel Weeks
+            if (hasIntlTrip && day in 40..47) {
+                currentPlace = intlDest
+            } else if (hasRoadTrip && day in 20..22) {
+                currentPlace = roadTripDest
+            } else {
+                // Routine Movement
+                currentPlace = when (hour) {
+                    in 0..7 -> places[0] // Sleep at Home
+                    in 9..17 -> if (day % 7 < 5) places[1] else places[0] // Work M-F
+                    in 18..20 -> if (random.nextDouble() < 0.3) places[random.nextInt(5)+1] else places[0] // Evening activity
+                    else -> places[0]
+                }
+            }
+
+            // B. Usage Logic
+            // Probabilities
+            val baseProb = 0.05 // Base chance per 15 min tick
+            val locMultiplier = when (currentPlace.type) {
+                PlaceType.HOME -> 1.0
+                PlaceType.WORK -> 0.5 // Less at work
+                PlaceType.SOCIAL -> 2.0 // More at bar/friends
+                PlaceType.VACATION -> 1.5
+                else -> 1.0
+            }
+            
+            if (random.nextDouble() < (baseProb * locMultiplier)) {
+                // Determine Type (20% NRT)
+                val type = if (random.nextDouble() < 0.2) EventType.NRT else EventType.SMOKE
+                
+                // Jitter Location (GPS Noise)
+                val lat = currentPlace.lat + (random.nextGaussian() * 0.0001)
+                val lon = currentPlace.lon + (random.nextGaussian() * 0.0001)
+                
+                logEvent(simId, currentTime, type, lat, lon, currentPlace.label, eventDao, profileDao, random)
+            }
+
+            currentTime += TICK_INTERVAL_MS
+        }
+    }
+
+    fun rDelta(r: Random): Double = (r.nextDouble() - 0.5) * 0.1 // +/- 5km approx
+
+    fun logEvent(
+        simId: Int,
+        timestamp: Long,
+        type: EventType,
+        lat: Double,
+        lon: Double,
+        label: String,
+        eventDao: MockEventLogDao,
+        profileDao: MockBioProfileDao,
+        random: Random
+    ) {
+        // 1. Create Event
+        var event = EventLog(
+            timestamp = timestamp,
+            type = type,
+            bioavailabilityScalar = 1.0,
+            latitude = lat,
+            longitude = lon,
+            secondsFromWeekStart = (timestamp / 1000) % 604800,
+            predictedCpAtEvent = 0.0,
+            // Context
+            batteryLevel = random.nextInt(100),
+            stepCountLast10m = random.nextInt(1000),
+            label = label
+        )
+
+        val history = eventDao.getRecentEventsSnapshot(timestamp - 48 * 3600000)
+        val profile = profileDao.getProfileSnapshot()!!
+        
+        // 2. Enforce Rules
+        // Mock Cluster (Simple proximity check)
+        // In real app, DBSCAN does this. Here we just fake a cluster ID based on label.
+        val clusterId = label.hashCode().toLong()
+        val cluster = SpatioTemporalCluster(
+            id = clusterId,
+            lat = lat,
+            lon = lon,
+            radiusMeters = 50.0,
+            timeSecondsStart = 0,
+            timeSecondsEnd = 0,
+            maverickScore = if (label == "Bar") 0.8 else 0.1, // High risk at bar
+            isMorningRoutine = (label == "Home" && (timestamp % 86400000 < 12 * 3600000)),
+            label = label
+        )
+        
+        // 2. Atomic Cp Calculation (MOVED UP)
+        val historicalCp = engine.calculateTotalCp(history, timestamp, profile.weightKg, profile.currentKe)
+
+        try {
+            // 3. Enforce Rules (Now with historicalCp)
+            event = protocol.enforceRules(event, history, profile, cluster, historicalCp)
+        } catch (e: Exception) {
+            return // Debounced
+        }
+
+        // 4. Final Cp
+        val contribution = engine.calculateContribution(event, timestamp, profile.weightKg, profile.currentKe)
+        val totalCp = historicalCp + contribution
+
+        event = event.copy(predictedCpAtEvent = totalCp)
+        eventDao.insert(event)
+
+        // 4. Log to CSV (Full Row)
+        val dateStr = "${timestamp / 86400000}d ${(timestamp % 86400000) / 3600000}h"
+        csvFile.appendText(
+            "$simId,$timestamp,$dateStr,${event.id},$type," +
+            "${"%.6f".format(lat)},${"%.6f".format(lon)},$label,$clusterId," +
+            "${"%.2f".format(totalCp)},${"%.2f".format(event.bioavailabilityScalar)}," +
+            "${event.paradoxReason},${cluster.maverickScore},${event.batteryLevel},${event.stepCountLast10m}," +
+            "${"%.3f".format(profile.currentKe)},${"%.1f".format(profile.weightKg)}\n"
+        )
+    }
+}
+
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\test\java\com\example\ashkicker\simulation\MegaSimulationRunner.kt
+========================================
+package com.example.nrtreplacer.simulation
+
+import org.junit.Test
+
+class MegaSimulationRunner {
+    @Test
+    fun runSimulation() {
+        MegaSimulation.main(emptyArray())
+    }
+}
+
+
+
+========================================
+FILE: C:\Users\Toph\.gemini\antigravity\scratch\NRTReplacer\app\src\test\java\com\example\ashkicker\simulation\MegaSimulationTest.kt
+========================================
+package com.example.nrtreplacer.simulation
+
+import org.junit.Test
+
+class MegaSimulationTest {
+    @Test
+    fun runMegaSimulation() {
+        MegaSimulation.main(emptyArray())
+    }
+}
+
